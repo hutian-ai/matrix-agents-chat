@@ -105,7 +105,9 @@ export async function ensureManagedAgent(input: {
     throw new Error("AGENT_CONFIG_INVALID");
   const local = resolve(root, ".local");
   await mkdir(local, { recursive: true, mode: 0o700 });
-  const release = await lockfile.lock(local);
+  const release = await lockfile.lock(local, {
+    retries: { retries: 15, minTimeout: 50, maxTimeout: 500 },
+  });
   try {
     const profiles = await loadAgentProfiles();
     const existing = profiles.find((profile) => profile.id === input.id);

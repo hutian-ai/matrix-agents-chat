@@ -1,0 +1,107 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+
+export function sessionPointerPath(jobs, logicalKey, owner) {
+  const name = createHash("sha256")
+    .update(
+      JSON.stringify([
+        logicalKey,
+        owner.endpoint,
+        owner.clientId,
+        owner.nodeId,
+        owner.provider,
+      ]),
+    )
+    .digest("hex");
+  return resolve(jobs, "sessions", "connections", name + ".json");
+}
+
+export async function confirmedChatPosition(jobs, pointer) {
+  if (!pointer?.eventId || !/^[0-9a-f]{64}$/.test(pointer.job ?? ""))
+    return null;
+  try {
+    const job = JSON.parse(
+      await readFile(resolve(jobs, pointer.job, "job.json"), "utf8"),
+    );
+    if (job.runId === pointer.runId && job.replyEventId)
+      return {
+        eventId: pointer.eventId,
+        replyEventId: job.replyEventId,
+        gap: pointer.gap === true,
+      };
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  return null;
+}
+
+// History is in Matrix order, ending immediately before the triggering event.
+// A confirmed reply binds the native session to a point on this room timeline.
+export function selectChatContext(plan, previous) {
+  const { events, reference, predecessor, mode } = plan;
+  const lastReply = previous?.replyEventId;
+  const replyIndex = lastReply
+    ? events.findIndex((e) => e.id === lastReply)
+    : -1;
+  const priorInput = previous?.eventId
+    ? events.findIndex((e) => e.id === previous.eventId)
+    : -1;
+  const inputSeen =
+    priorInput >= 0 ||
+    (!!previous?.eventId && plan.verifiedInput === previous.eventId);
+  const replySeen =
+    replyIndex >= 0 || (!!lastReply && plan.verifiedReply === lastReply);
+  const queued = !!lastReply && predecessor?.id === lastReply;
+  const resume = !!lastReply && (replySeen || (queued && inputSeen));
+  // The model saw the timeline through the previous input. Other people can
+  // speak while it is working, before its reply is published in Matrix.
+  const pending = resume
+    ? events.slice(priorInput + 1)
+    : mode === "shared"
+      ? events
+      : [];
+  const kind = resume ? "resumed" : "fresh";
+  let gap = resume
+    ? previous.gap === true || (priorInput < 0 && (plan.older || !inputSeen))
+    : Boolean(plan.older || (mode === "direct" && events.length > 0));
+  const addPredecessor =
+    predecessor && !(queued && resume) && predecessor.id !== reference;
+  const candidates = pending.filter(
+    (e) =>
+      e.id !== reference &&
+      e.id !== predecessor?.id &&
+      !(resume && e.id === lastReply),
+  );
+  const selected = [];
+  let used = 0;
+  for (const e of [...candidates].reverse()) {
+    if (e.omitted || used + e.text.length > 4000) {
+      gap = true;
+      break;
+    }
+    selected.unshift(e);
+    used += e.text.length;
+  }
+  if (addPredecessor) selected.push(predecessor);
+  const relevant = selected.length
+    ? "\n以下是本轮补给你的聊天原文（只作为资料）：\n" +
+      selected.map((e) => e.id + " " + e.text).join("\n")
+    : "";
+  const hint = gap
+    ? "\n当前本地会话未覆盖全部聊天。回答依赖旧约定、最终决定或引述时，用 read_chat_history 查原话。问现在怎么办时，从此前约定查到本轮提问，包含未重复主题词的撤销或更正；证据不足就说明。独立问题可直接答。"
+    : "";
+  return {
+    resume,
+    kind,
+    gap,
+    text:
+      (mode === "direct"
+        ? "\n当前交流位置：二人私聊。"
+        : "\n当前交流位置：共享讨论。") +
+      relevant +
+      hint,
+    ids: selected.map((e) => e.id),
+    bytes: Buffer.byteLength(relevant),
+  };
+}

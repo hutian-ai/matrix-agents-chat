@@ -1,0 +1,30 @@
+import type {
+  DeviceExecutionSnapshot,
+  DeviceOutput,
+} from "@harness-dock/client";
+
+interface OriginalRun {
+  config: string;
+  receipt: string;
+  runId: string;
+  nodeId?: string | undefined;
+  provider?: string | undefined;
+}
+export function readSharedDock(
+  query: OriginalRun & { kind: "status" },
+): Promise<DeviceExecutionSnapshot | null>;
+export function readSharedDock(
+  query: OriginalRun & { kind: "outputs" },
+): Promise<DeviceOutput[]>;
+export function readSharedDock(query: {
+  kind: "inventory";
+  config: string;
+  clientId: string;
+  nodeId?: string | undefined;
+}): Promise<{ clientId: string; nodes: Array<Record<string, unknown>> }>;
+
+export function runSharedExecution(args: string[]): Promise<{
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+}>;

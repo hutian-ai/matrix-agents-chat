@@ -1,18 +1,85 @@
+import {
+  selectChatContext,
+  sessionPointerPath,
+  confirmedChatPosition,
+} from "./chat-continuity.mjs";
 // Optional execution bridge. Matrix and product authorization remain in the caller.
 import { ServerClient, loadClientOptions } from "@harness-dock/client";
-import { mkdir, readFile, readdir, open, rename, rm } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import {
+  appendFile,
+  mkdir,
+  readFile,
+  readdir,
+  open,
+  rename,
+  rm,
+} from "node:fs/promises";
+import { basename, dirname, posix, resolve, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { randomUUID, createHash } from "node:crypto";
 import { runtimeInventory } from "./runtime-inventory.mjs";
 
-export async function runExecution() {
+async function optionalRecord(path) {
+  try {
+    return JSON.parse(await readFile(path, "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+// Old pointers did not name a Dock connection. Verify their originating job
+// before adopting one in a connection-specific conversation.
+async function legacySession(jobs, logicalKey, owner) {
+  const pointer = await optionalRecord(
+    resolve(jobs, "sessions", logicalKey + ".json"),
+  );
+  if (!pointer) return null;
+  if (
+    !pointer.key?.startsWith(logicalKey + ":") ||
+    !pointer.runId ||
+    !pointer.nativeId
+  )
+    throw new Error("session_identity_unconfirmed");
+  for (const entry of await readdir(jobs, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !/^[\da-f]{64}$/i.test(entry.name)) continue;
+    const directory = resolve(jobs, entry.name);
+    const job = await optionalRecord(resolve(directory, "job.json"));
+    if (job?.runId !== pointer.runId) continue;
+    const [client, receipt, input] = await Promise.all(
+      ["dock-client.json", "dock-receipt.json", "execution-input.json"].map(
+        (name) => optionalRecord(resolve(directory, name)),
+      ),
+    );
+    if (
+      !client?.endpoint ||
+      !client.clientId ||
+      client.clientId !== receipt?.clientId ||
+      receipt.runId !== pointer.runId ||
+      receipt.input?.provider !== job.provider ||
+      receipt.nodeId !== job.nodeId ||
+      input?.runId !== pointer.runId ||
+      input.sessionKey !== pointer.key
+    )
+      throw new Error("session_identity_unconfirmed");
+    return client.endpoint === owner.endpoint &&
+      client.clientId === owner.clientId &&
+      job.nodeId === owner.nodeId &&
+      job.provider === owner.provider
+      ? pointer
+      : null;
+  }
+  throw new Error("session_identity_unconfirmed");
+}
+
+export async function runExecution(argv = process.argv.slice(2), shared) {
   process.umask(0o077);
   const {
     positionals: [command, config],
     values,
   } = parseArgs({
+    args: argv,
     allowPositionals: true,
     options: Object.fromEntries(
       [
@@ -29,14 +96,18 @@ export async function runExecution() {
         "files-manifest",
         "runtime-bridge",
         "caller-tools",
+        "retry-admission",
       ].map((key) => [key, { type: "string" }]),
     ),
   });
+  let result;
+  const diagnostics = [];
   let client,
     remove,
     timer,
     flushing = Promise.resolve(),
     attempted = false,
+    nativeStarted = false,
     active = true;
   const directory = values["interaction-dir"];
   const stagingManifest =
@@ -104,12 +175,24 @@ export async function runExecution() {
     }
     await rename(tmp, path);
   }
+  let lastAttention;
   function persist() {
     state.revision++;
     const snapshot = structuredClone(state);
-    flushing = flushing.then(() =>
-      atomic(resolve(directory, "activity.json"), snapshot),
-    );
+    flushing = flushing.then(async () => {
+      await atomic(resolve(directory, "activity.json"), snapshot);
+      const attention = snapshot.interactions.some(
+        (request) => request.status === "pending",
+      )
+        ? "approval"
+        : snapshot.state;
+      if (lastAttention !== attention) {
+        await atomic(resolve(directory, "attention.json"), attention).catch(
+          () => {},
+        );
+        lastAttention = attention;
+      }
+    });
     return flushing;
   }
   function event(type, payload) {
@@ -261,6 +344,12 @@ export async function runExecution() {
       }
     }
   }
+  const grantRefusals = new Map([
+    ["expired", "caller_grant_expired"],
+    ["ended", "caller_grant_ended"],
+    ["blocked", "caller_grant_blocked"],
+    ["scope_changed", "caller_grant_scope_changed"],
+  ]);
   let callerBridge;
   async function callerRequest(body) {
     const response = await fetch(callerBridge.url, {
@@ -273,11 +362,30 @@ export async function runExecution() {
       },
       body: JSON.stringify(body),
     });
-    if (!response.ok) throw new Error("caller_tool_unconfirmed");
+    if (!response.ok) {
+      if (body.action !== "describe")
+        throw new Error("caller_tool_unconfirmed");
+      const refusal =
+        response.status === 403
+          ? await response.json().catch(() => null)
+          : null;
+      throw new Error(
+        grantRefusals.get(refusal?.grantReason) ?? "caller_grant_unavailable",
+      );
+    }
     return response.json();
   }
   let identity;
-  let sessionPath, sessionRecord;
+  let sessionPath,
+    sessionRecord,
+    admissionCall,
+    frozenInput,
+    materials,
+    clientId,
+    endpoint,
+    capacity;
+  const retry = values["retry-admission"] === "yes";
+  const waitingFile = directory && resolve(directory, "waiting-admission.json");
   try {
     if (
       command !== "run" ||
@@ -298,21 +406,79 @@ export async function runExecution() {
       mode: 0o700,
     });
     const options = await loadClientOptions(config);
-    runtimeClientId = options.clientId;
+    endpoint = options.endpoint;
+    runtimeClientId = clientId = options.clientId;
+    const waiting = retry
+      ? JSON.parse(await readFile(waitingFile, "utf8"))
+      : null;
+    if (
+      retry &&
+      (waiting.runId !== values["run-id"] ||
+        waiting.clientId !== clientId ||
+        (waiting.endpoint !== undefined &&
+          waiting.endpoint !== options.endpoint) ||
+        waiting.nodeId !== values["node-id"] ||
+        waiting.input?.runId !== waiting.runId ||
+        waiting.input?.provider !== values.provider ||
+        !["device_busy", "session_busy"].includes(waiting.reason))
+    )
+      throw new Error("admission_identity_mismatch");
     if (values["session-key"]) {
-      const folder = resolve(directory, "..", "sessions");
+      const logicalKey = values["session-key"];
+      if (logicalKey.includes("/") || logicalKey.includes("\\"))
+        throw new Error("session_identity_unconfirmed");
+      const jobs = dirname(resolve(directory));
+      const folder = resolve(jobs, "sessions", "connections");
+      const owner = {
+        endpoint: options.endpoint,
+        clientId,
+        nodeId: values["node-id"],
+        provider: values.provider,
+      };
       await mkdir(folder, { recursive: true, mode: 0o700 });
-      sessionPath = resolve(folder, `${values["session-key"]}.json`);
-      try {
-        sessionRecord = JSON.parse(await readFile(sessionPath, "utf8"));
-      } catch (error) {
-        if (error.code !== "ENOENT") throw error;
-      }
+      sessionPath = sessionPointerPath(jobs, logicalKey, owner);
+      if (!waiting)
+        sessionRecord =
+          (await optionalRecord(sessionPath)) ??
+          (await legacySession(jobs, logicalKey, owner));
+      if (
+        sessionRecord &&
+        (!sessionRecord.key?.startsWith(logicalKey + ":") ||
+          !sessionRecord.nativeId ||
+          !sessionRecord.runId)
+      )
+        throw new Error("session_identity_unconfirmed");
     }
-    const input = {
+    const plan = await optionalRecord(resolve(directory, "chat-sources.json"));
+    let extra = "";
+    let transfer;
+    if (plan && !waiting) {
+      const confirmed = await confirmedChatPosition(
+        dirname(directory),
+        sessionRecord,
+      );
+      const selection = selectChatContext(plan, confirmed);
+      if (!selection.resume) sessionRecord = null;
+      extra = selection.text;
+      transfer = {
+        kind: selection.kind,
+        gap: selection.gap,
+        ids: selection.ids,
+        historyBytes: selection.bytes,
+        eventId: plan.eventId,
+        reference: plan.reference,
+        previousRunId: sessionRecord?.runId,
+        historyReadMs: plan.historyReadMs,
+        materialBytes: plan.materialBytes,
+      };
+      await atomic(resolve(directory, "chat-transfer.json"), transfer);
+    }
+    if (plan && waiting)
+      transfer = await optionalRecord(resolve(directory, "chat-transfer.json"));
+    const input = waiting?.input ?? {
       provider: values.provider,
       runId: values["run-id"],
-      prompt: await readFile(values["prompt-file"], "utf8"),
+      prompt: (await readFile(values["prompt-file"], "utf8")) + extra,
       ...(values["execution-config"]
         ? { config: JSON.parse(values["execution-config"]) }
         : {}),
@@ -331,6 +497,11 @@ export async function runExecution() {
           }
         : {}),
     };
+    identity = {
+      runId: input.runId,
+      nodeId: values["node-id"],
+      provider: input.provider,
+    };
     if (values["caller-tools"]) {
       callerBridge = JSON.parse(await readFile(values["caller-tools"], "utf8"));
       if (
@@ -340,23 +511,26 @@ export async function runExecution() {
         !/^[a-f0-9]{64}$/.test(callerBridge.token)
       )
         throw new Error("caller_bridge_invalid");
-      const catalog = await callerRequest({ action: "describe" });
-      input.tools = {
-        name: "hutian_context",
-        definitions: catalog.definitions,
-      };
+      if (!waiting || plan) {
+        const catalog = await callerRequest({ action: "describe" });
+        if (
+          waiting &&
+          JSON.stringify(input.tools?.definitions) !==
+            JSON.stringify(catalog.definitions)
+        )
+          throw new Error("caller_grant_changed");
+        input.tools = {
+          name: "hutian_context",
+          definitions: catalog.definitions,
+        };
+      }
     }
-    identity = {
-      runId: input.runId,
-      nodeId: values["node-id"],
-      provider: input.provider,
-    };
     await mkdir(dirname(resolve(values.receipt)), {
       recursive: true,
       mode: 0o700,
     });
     // Immutable receipt stays compatible with the existing CLI's observation path.
-    const receipt = await open(resolve(values.receipt), "wx", 0o600);
+    frozenInput = input;
     const receiptInput = {
       provider: input.provider,
       runId: input.runId,
@@ -365,28 +539,42 @@ export async function runExecution() {
       ...(input.config ? { config: input.config } : {}),
       ...(input.tools ? { tools: input.tools } : {}),
     };
-    try {
-      await receipt.writeFile(
-        JSON.stringify({
-          version: 1,
-          clientId: options.clientId,
-          nodeId: identity.nodeId,
-          runId: input.runId,
-          createdAt: state.startedAt,
-          input: receiptInput,
-        }),
-      );
-      await receipt.sync();
-    } finally {
-      await receipt.close();
+    if (waiting) {
+      const saved = JSON.parse(await readFile(values.receipt, "utf8"));
+      if (
+        saved.clientId !== clientId ||
+        saved.nodeId !== identity.nodeId ||
+        saved.runId !== input.runId ||
+        JSON.stringify(saved.input) !== JSON.stringify(receiptInput)
+      )
+        throw new Error("receipt_identity_conflict");
+      // Consume positive non-admission evidence before submitting anything. A crash afterwards can only reconcile.
+      await rm(waitingFile);
+    } else {
+      const receipt = await open(resolve(values.receipt), "wx", 0o600);
+      try {
+        await receipt.writeFile(
+          JSON.stringify({
+            version: 1,
+            clientId: options.clientId,
+            nodeId: identity.nodeId,
+            runId: input.runId,
+            createdAt: state.startedAt,
+            input: receiptInput,
+          }),
+        );
+        await receipt.sync();
+      } finally {
+        await receipt.close();
+      }
     }
     await persist();
-    client = new ServerClient(options);
+    client = shared ? shared.connect(options) : new ServerClient(options);
     await client.ready;
     const peer = client.node(identity.nodeId),
       boot = peer?.daemonId;
     if (!peer?.connected || !boot) throw new Error("runtime_unavailable");
-    remove = peer.onExecutionCallback(async (call, context) => {
+    const handleCallback = async (call, context) => {
       if (
         !active ||
         call.runId !== state.runId ||
@@ -394,6 +582,15 @@ export async function runExecution() {
         context.daemonId !== boot
       )
         throw new Error("callback_expired");
+      if (call.kind === "ready") {
+        nativeStarted = true;
+        if (
+          input.resumeSessionId &&
+          input.resumeSessionId !== call.payload.sessionId
+        )
+          throw new Error("session_identity_unconfirmed");
+        state.state = "running";
+      }
       await event(call.kind, call.payload);
       if (
         call.kind === "ready" &&
@@ -401,6 +598,13 @@ export async function runExecution() {
         typeof call.payload.sessionId === "string"
       ) {
         sessionRecord = {
+          ...(plan
+            ? {
+                job: basename(directory),
+                eventId: plan.eventId,
+                gap: transfer?.gap,
+              }
+            : {}),
           key: input.sessionKey,
           nativeId: call.payload.sessionId,
           runId: input.runId,
@@ -478,17 +682,41 @@ export async function runExecution() {
       }
       if (call.kind === "toolCall") {
         if (!callerBridge) throw new Error("caller_tool_unavailable");
+        const started = performance.now();
+        let succeeded = false,
+          bytes = 0;
         try {
-          return await callerRequest({ action: "call", ...call.payload });
+          const result = await callerRequest({
+            action: "call",
+            ...call.payload,
+          });
+          succeeded = result.isError !== true;
+          bytes = Buffer.byteLength(JSON.stringify(result.content ?? null));
+          return result;
         } catch {
           return {
             content: "工具结果尚未确认，请核对原操作，不要另建写入请求重试。",
             isError: true,
           };
+        } finally {
+          if (plan)
+            await appendFile(
+              resolve(directory, "context-tool-metrics.jsonl"),
+              JSON.stringify({
+                tool: call.payload.name,
+                ms: Math.round(performance.now() - started),
+                bytes,
+                succeeded,
+              }) + "\n",
+              { mode: 0o600 },
+            ).catch(() => {});
         }
       }
       return null;
-    });
+    };
+    remove = shared
+      ? shared.subscribe(peer, state.runId, handleCallback)
+      : peer.onExecutionCallback(handleCallback);
     let polling = false;
     let reading = false;
     timer = setInterval(() => {
@@ -509,16 +737,31 @@ export async function runExecution() {
           });
       }
     }, 200);
+    materials = waiting
+      ? waiting.materials
+      : values["files-manifest"]
+        ? JSON.parse(await readFile(values["files-manifest"], "utf8"))
+        : [];
+    if (!waiting && stagingManifest) await rm(stagingManifest);
+    admissionCall = "inventory";
     const inventory = await peer.request("inventory", {}, 120000);
+    admissionCall = undefined;
+    if (
+      inventory.concurrency?.enabled &&
+      Number.isSafeInteger(inventory.concurrency.maximum) &&
+      inventory.concurrency.maximum > 0 &&
+      Array.isArray(inventory.activeRunIds) &&
+      inventory.activeRunIds.length >= inventory.concurrency.maximum
+    )
+      capacity = {
+        used: inventory.activeRunIds.length,
+        maximum: inventory.concurrency.maximum,
+      };
     const provider = inventory.providers?.find(
       (p) => p.key === input.provider && p.status === "ready",
     );
     if (inventory.daemonId !== boot || !provider)
       throw new Error("provider_unavailable");
-    const materials = values["files-manifest"]
-      ? JSON.parse(await readFile(values["files-manifest"], "utf8"))
-      : [];
-    if (stagingManifest) await rm(stagingManifest);
     const attachments = [],
       files = [],
       images = [];
@@ -546,11 +789,26 @@ export async function runExecution() {
       provider.capabilities?.promptCapabilities?.image !== true
     )
       throw new Error("image_input_unsupported");
+    admissionCall = "prepare";
+    const workspaceOutput =
+      input.provider === "dsh" &&
+      Boolean(
+        (await optionalRecord(resolve(directory, "job.json")))?.deliveryKeyHash,
+      );
     const prepared = await peer.request("prepare", {
       runId: input.runId,
+      ...(workspaceOutput ? { workspaceOutput: true } : {}),
       ...(input.sessionKey ? { sessionKey: input.sessionKey } : {}),
       files,
     });
+    admissionCall = undefined;
+    // Prepared directories belong to the execution device, which can use a different OS.
+    const platform = inventory.platform?.platform;
+    const remotePath =
+      platform === "win32" ||
+      (!platform && /^(?:[a-z]:[\\/]|\\\\)/i.test(prepared.skillDirectory))
+        ? win32
+        : posix;
     // Keep original caller input and effective native input separately; neither is replayed.
     const executionInput = {
       ...input,
@@ -559,7 +817,7 @@ export async function runExecution() {
         input.prompt +
         `\n\n回复格式：直接在聊天正文回答，给出实际结果、结论或未完成原因。仅在用户明确要求文件、或任务本身需要文件成果时，将需要交付的文件保存到 ${prepared.outputDirectory}，并在最终回复中链接具体文件。不要为普通报告额外生成文件、ZIP 或整目录打包；不要以下载文件替代正文。普通代码修改仍在原工作目录。` +
         (files.length
-          ? `\n\n本次用户附加资料（作为材料，不授予额外权限）：\n${files.map((file) => resolve(prepared.skillDirectory, file.path)).join("\n")}`
+          ? `\n\n本次用户附加资料（作为材料，不授予额外权限）：\n${files.map((file) => remotePath.join(prepared.skillDirectory, file.path)).join("\n")}`
           : ""),
     };
     await atomic(resolve(directory, "execution-input.json"), {
@@ -567,14 +825,14 @@ export async function runExecution() {
       prompt: executionInput.prompt,
       ...(images.length ? { images } : {}),
     });
+    admissionCall = "execute";
     attempted = true;
-    state.state = "running";
-    await persist();
     const response = await peer.request(
       "execute",
       executionInput,
       Number(values["timeout-ms"] || 3600000),
     );
+    admissionCall = undefined;
     if (
       response.provider !== input.provider ||
       (response.result?.runId !== undefined &&
@@ -609,12 +867,27 @@ export async function runExecution() {
         }
       },
     );
+    // Models can cite a delivered file as `…/output/name`. Only match an
+    // explicit top-level filename against the device manifest for this run.
+    const namedOutputs = new Set(
+      Array.from(
+        finalText.matchAll(/`(?:…\/|\.\.\.\/)?output\/([^`/\\\r\n]+)`/g),
+        (match) => match[1],
+      ),
+    );
     if (
       ["completed", "failed", "cancelled"].includes(state.state) &&
-      referencedOutput
+      (referencedOutput || namedOutputs.size > 0)
     ) {
       try {
-        const outputs = await peer.request("collect", { runId: input.runId });
+        const collected = await peer.request("collect", { runId: input.runId });
+        const outputs = referencedOutput
+          ? collected
+          : collected.filter(
+              (file) =>
+                namedOutputs.has(file.name) &&
+                file.reference.replaceAll("\\", "/") === outputRoot + file.name,
+            );
         await atomic(resolve(directory, "outputs.json"), outputs);
         state.outputs = outputs.map((output) => {
           const metadata = { ...output };
@@ -624,7 +897,7 @@ export async function runExecution() {
         state.outputsState = outputs.length ? "available" : "none";
       } catch (error) {
         state.outputsState = "unconfirmed";
-        console.error(
+        diagnostics.push(
           JSON.stringify({
             phase: "outputs_unconfirmed",
             error:
@@ -636,24 +909,69 @@ export async function runExecution() {
       }
     } else if (["completed", "failed", "cancelled"].includes(state.state))
       state.outputsState = "none";
-    console.log(
-      JSON.stringify({
-        ...identity,
-        state: state.state,
-        result: response.result,
-      }),
-    );
+    result = {
+      ...identity,
+      state: state.state,
+      result: response.result,
+    };
   } catch (error) {
-    state.state = attempted ? "unknown" : "failed";
+    const code =
+      admissionCall && error?.message === "busy"
+        ? "device_busy"
+        : error?.message;
+    const busy =
+      !nativeStarted &&
+      admissionCall &&
+      ["session_busy", "device_busy"].includes(code);
+    const refused =
+      !nativeStarted &&
+      admissionCall &&
+      [
+        "provider_unavailable",
+        "model_unavailable",
+        "unsupported_config",
+        "configuration_unavailable",
+        "execution_not_prepared",
+        "resource_exhausted:managed_state_bytes",
+        "unresolved_execution",
+        "image_input_unsupported",
+      ].includes(code);
+    const unconfirmed =
+      (attempted && !busy && !refused) ||
+      error?.code === "EEXIST" ||
+      ["receipt_identity_conflict", "admission_identity_mismatch"].includes(
+        code,
+      );
     const failureCode =
-      !attempted &&
-      ["image_input_unsupported", "image_input_too_large"].includes(
-        error?.message,
-      )
-        ? error.message
-        : "execution_unconfirmed";
+      busy ||
+      refused ||
+      (!attempted &&
+        [
+          "runtime_unavailable",
+          "provider_unavailable",
+          "session_identity_unconfirmed",
+          "image_input_unsupported",
+          "image_input_too_large",
+          "caller_grant_unavailable",
+          "caller_grant_changed",
+          ...grantRefusals.values(),
+        ].includes(code))
+        ? code
+        : unconfirmed
+          ? "execution_unconfirmed"
+          : "not_submitted";
+    state.state = busy ? "queued" : unconfirmed ? "unknown" : "failed";
+    if (busy)
+      await atomic(waitingFile, {
+        ...identity,
+        clientId,
+        endpoint,
+        input: frozenInput,
+        materials,
+        reason: code,
+      });
     // Private diagnostic log; retain the actual transport failure for diagnosis.
-    console.error(
+    diagnostics.push(
       JSON.stringify({
         phase: "execution_unconfirmed",
         error:
@@ -662,15 +980,13 @@ export async function runExecution() {
             : String(error).slice(0, 1000),
       }),
     );
-    console.log(
-      JSON.stringify({
-        ...identity,
-        state: state.state,
-        submission: attempted ? "unconfirmed" : "not_submitted",
-        error: failureCode,
-      }),
-    );
-    process.exitCode = 2;
+    result = {
+      ...identity,
+      state: state.state,
+      submission: unconfirmed ? "unconfirmed" : "not_submitted",
+      error: failureCode,
+      ...(busy && code === "device_busy" && capacity ? { capacity } : {}),
+    };
   } finally {
     if (stagingManifest)
       await rm(stagingManifest, { force: true }).catch(() => {});
@@ -689,8 +1005,17 @@ export async function runExecution() {
     for (const resolveDecision of pending.values()) resolveDecision("deny");
     if (directory) await persist().catch(() => {});
     remove?.();
-    await client?.close();
+    if (!shared) await client?.close();
   }
+  const stdout = JSON.stringify(result);
+  const stderr = diagnostics.join("\n");
+  const exitCode = result.error ? 2 : 0;
+  if (!shared) {
+    console.log(stdout);
+    if (stderr) console.error(stderr);
+    process.exitCode = exitCode;
+  }
+  return { stdout, stderr, exitCode };
 }
 if (
   process.argv[1] &&

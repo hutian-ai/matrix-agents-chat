@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, readdir } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, open, readFile, readdir, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -26,8 +26,11 @@ interface Operation {
   userId: string;
   deviceId: string | null;
   roomId: string;
+  /** Absent on operations written before discussion-scoped queues. */
+  threadRootId?: string | null;
   eventId: string;
   resumeOnly: boolean;
+  queueId?: string;
   context?: HostContext;
 }
 interface Outcome {
@@ -37,13 +40,28 @@ interface Outcome {
   error?: string;
 }
 interface Queued extends Operation {
-  state: "queued" | "paused" | "dispatched" | "cancelled";
+  state: "queued" | "paused" | "dispatching" | "dispatched" | "cancelled";
   createdAt: number;
   predecessor?: Operation | undefined;
+  waitReason?: "device_busy" | "session_busy";
+  retryAfter?: number;
+  waitAttempts?: number;
+  capacity?: HostResult["capacity"];
 }
 const queueDirectory = resolve(directory, "queue");
 
-export async function queuedHostRequests() {
+const lockQueue = () =>
+  lockfile.lock(directory, {
+    retries: { retries: 35, minTimeout: 15, maxTimeout: 150 },
+  });
+const saveItem = (item: Queued) =>
+  writeFileAtomic(
+    resolve(queueDirectory, item.id + ".json"),
+    JSON.stringify(item),
+    { mode: 0o600 },
+  );
+
+export async function queueEntries() {
   await mkdir(queueDirectory, { recursive: true, mode: 0o700 });
   const entries = await Promise.all(
     (await readdir(queueDirectory))
@@ -51,28 +69,47 @@ export async function queuedHostRequests() {
       .map((n) => readJson<Queued>(resolve(queueDirectory, n))),
   );
   return entries
-    .filter((q): q is Queued =>
-      Boolean(q && ["queued", "paused"].includes(q.state)),
-    )
+    .filter((q): q is Queued => q !== null)
     .sort((a, b) => a.createdAt - b.createdAt);
+}
+export async function queuedHostRequests() {
+  return (await queueEntries()).filter(
+    (q) => q.state === "queued" || q.state === "paused",
+  );
+}
+function sameConversation(
+  a: Pick<Operation, "agentId" | "roomId" | "threadRootId">,
+  b: Pick<Operation, "agentId" | "roomId" | "threadRootId">,
+) {
+  return (
+    a.agentId === b.agentId &&
+    a.roomId === b.roomId &&
+    (a.threadRootId ?? null) === (b.threadRootId ?? null)
+  );
+}
+
+function sameRequest(
+  item: Operation,
+  agentId: string,
+  roomId: string,
+  eventId: string,
+) {
+  return (
+    item.agentId === agentId &&
+    item.roomId === roomId &&
+    item.eventId === eventId
+  );
 }
 export async function hostQueueState(
   agentId: string,
   roomId: string,
   eventId: string,
 ) {
-  await mkdir(queueDirectory, { recursive: true, mode: 0o700 });
-  for (const name of await readdir(queueDirectory)) {
-    if (!/^[\da-f-]{36}\.json$/i.test(name)) continue;
-    const item = await readJson<Queued>(resolve(queueDirectory, name));
-    if (
-      item?.agentId === agentId &&
-      item.roomId === roomId &&
-      item.eventId === eventId
-    )
-      return item.state;
-  }
-  return null;
+  return (
+    (await queueEntries()).findLast((q) =>
+      sameRequest(q, agentId, roomId, eventId),
+    )?.state ?? null
+  );
 }
 
 export async function changeQueuedRequest(
@@ -80,84 +117,154 @@ export async function changeQueuedRequest(
   roomId: string,
   action: "cancel" | "start",
 ) {
-  const path = resolve(queueDirectory, `${id}.json`);
-  const release = await lockfile.lock(directory);
+  const release = await lockQueue();
   try {
-    const item = await readJson<Queued>(path);
+    const item = await readJson<Queued>(resolve(queueDirectory, id + ".json"));
+    if (
+      item?.roomId === roomId &&
+      action === "cancel" &&
+      item.state === "cancelled"
+    )
+      return;
     if (
       !item ||
       item.roomId !== roomId ||
-      !["queued", "paused"].includes(item.state)
+      !(action === "start"
+        ? item.state === "paused"
+        : ["queued", "paused"].includes(item.state))
     )
       throw new HostRequestError("排队项已改变，请刷新。");
     item.state = action === "cancel" ? "cancelled" : "queued";
     if (action === "start") delete item.predecessor;
-    await writeFileAtomic(path, JSON.stringify(item), { mode: 0o600 });
+    else delete item.context;
+    await saveItem(item);
+    if (action === "cancel" && item.waitReason) {
+      const agent = (await loadAgentProfiles()).find(
+        (profile) =>
+          profile.id === item.agentId &&
+          profile.client.getSafeUserId() === item.userId &&
+          profile.client.getDeviceId() === item.deviceId,
+      );
+      if (agent) {
+        const job = jobLocation(agent.client, item.roomId, item.eventId);
+        await rm(resolve(job.directory, "waiting-admission.json"), {
+          force: true,
+        });
+      }
+    }
   } finally {
     await release();
   }
 }
 
 export async function pumpHostQueue() {
-  if (await activeHostRequest()) return;
+  // Older workers own an exclusive connection until their original run ends.
+  if (await legacyHostRequest()) return;
+  const running = await activeHostRequests();
   const profiles = await loadAgentProfiles();
-  for (const item of await queuedHostRequests()) {
-    if (item.state !== "queued") continue;
-    const agent = profiles.find(
-      (a) =>
-        a.id === item.agentId &&
-        a.client.getSafeUserId() === item.userId &&
-        a.client.getDeviceId() === item.deviceId,
-    );
-    if (!agent) continue;
-    let continuationReplyId: string | undefined;
-    if (item.predecessor) {
-      const previousAgent = profiles.find(
-        (a) => a.id === item.predecessor!.agentId,
-      );
-      const result = previousAgent
-        ? await hostOutcome(
-            previousAgent.client,
-            item.predecessor.roomId,
-            item.predecessor.eventId,
-          )
-        : null;
+  const release = await lockQueue();
+  let selected: Operation | undefined;
+  try {
+    const entries = await queueEntries();
+    for (const item of entries) {
       if (
-        result?.result?.state !== "replied" &&
-        result?.result?.state !== "skipped"
-      ) {
-        item.state = "paused";
-        await writeFileAtomic(
-          resolve(queueDirectory, `${item.id}.json`),
-          JSON.stringify(item),
-          { mode: 0o600 },
-        );
+        !(
+          ["queued", "dispatching"].includes(item.state) ||
+          (item.state === "paused" &&
+            entries.some(
+              (q) => q.id === item.predecessor?.id && q.state === "cancelled",
+            ))
+        ) ||
+        (item.retryAfter ?? 0) > Date.now()
+      )
         continue;
+      if (
+        running.some(
+          (op) =>
+            sameConversation(op, item) ||
+            (op.agentId === item.agentId &&
+              op.roomId === item.roomId &&
+              (op.threadRootId === undefined ||
+                item.threadRootId === undefined)),
+        )
+      )
+        continue;
+      const agent = profiles.find(
+        (a) =>
+          a.id === item.agentId &&
+          a.client.getSafeUserId() === item.userId &&
+          a.client.getDeviceId() === item.deviceId,
+      );
+      if (!agent) continue;
+      let previous = item.predecessor;
+      let blocked = false;
+      const visited = new Set<string>();
+      while (previous) {
+        const pred =
+          entries.find((q) => q.id === previous!.id) ??
+          entries.find((q) =>
+            sameRequest(
+              q,
+              previous!.agentId,
+              previous!.roomId,
+              previous!.eventId,
+            ),
+          );
+        if (!pred) break;
+        if (visited.has(pred.id)) {
+          blocked = true;
+          break;
+        }
+        visited.add(pred.id);
+        if (pred.state !== "cancelled") {
+          blocked = pred.state !== "dispatched";
+          break;
+        }
+        previous = pred.predecessor;
       }
-      if (typeof result.result.replyEventId === "string")
-        continuationReplyId = result.result.replyEventId;
+      if (blocked) continue;
+      let context = item.context;
+      if (previous) {
+        const outcome = await hostOutcome(
+          agent.client,
+          previous.roomId,
+          previous.eventId,
+        );
+        if (!["replied", "skipped"].includes(outcome?.result?.state ?? "")) {
+          item.state = "paused";
+          await saveItem(item);
+          continue;
+        }
+        if (outcome?.result?.replyEventId)
+          context = {
+            ...context,
+            continuationReplyId: outcome.result.replyEventId,
+          };
+      }
+      if (item.state === "paused") {
+        item.state = "queued";
+        await saveItem(item);
+      }
+      selected = {
+        id: randomUUID(),
+        agentId: item.agentId,
+        roomId: item.roomId,
+        ...(item.threadRootId !== undefined
+          ? { threadRootId: item.threadRootId }
+          : {}),
+        eventId: item.eventId,
+        userId: item.userId,
+        deviceId: item.deviceId,
+        resumeOnly: item.resumeOnly,
+        queueId: item.id,
+        ...(context ? { context } : {}),
+      };
+      break;
     }
-    try {
-      await launchHostRequest(
-        agent,
-        item.roomId,
-        item.eventId,
-        item.resumeOnly,
-        continuationReplyId
-          ? { ...item.context, continuationReplyId }
-          : item.context,
-      );
-      item.state = "dispatched";
-      await writeFileAtomic(
-        resolve(queueDirectory, `${item.id}.json`),
-        JSON.stringify(item),
-        { mode: 0o600 },
-      );
-    } catch {
-      /* Preserve the original intent. No alternate run is created. */
-    }
-    return;
+  } finally {
+    await release();
   }
+  if (selected) await startWorker(selected);
 }
 
 async function readJson<T>(file: string): Promise<T | null> {
@@ -175,22 +282,52 @@ async function readJson<T>(file: string): Promise<T | null> {
   }
 }
 
-/** 活动信息只有在宿主执行锁仍有效时才显示；历史文件不被当作存活的进程。 */
+function sessionDirectory({
+  agentId,
+  roomId,
+  threadRootId,
+}: Pick<Operation, "agentId" | "roomId" | "threadRootId">) {
+  const key = createHash("sha256")
+    .update(
+      JSON.stringify(
+        threadRootId ? [agentId, roomId, threadRootId] : [agentId, roomId],
+      ),
+    )
+    .digest("hex");
+  return resolve(execution, key);
+}
+
+async function lockedOperation(lock: string, folder: string) {
+  try {
+    if (await lockfile.check(lock))
+      return readJson<Operation>(resolve(folder, "active.json"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  return null;
+}
+
+export function legacyHostRequest() {
+  return lockedOperation(execution, directory);
+}
+
+export async function activeHostRequests() {
+  await mkdir(execution, { recursive: true, mode: 0o700 });
+  const locks = (await readdir(execution)).filter((name) =>
+    /^[0-9a-f]{64}\.lock$/.test(name),
+  );
+  const active = await Promise.all([
+    lockedOperation(execution, directory),
+    ...locks.map((name) => {
+      const path = resolve(execution, name.slice(0, -5));
+      return lockedOperation(path, path);
+    }),
+  ]);
+  return active.filter((op): op is Operation => op !== null);
+}
+
 export async function activeHostRequest() {
-  if (
-    !(await lockfile.check(execution).catch((error) => {
-      if (
-        error &&
-        typeof error === "object" &&
-        "code" in error &&
-        error.code === "ENOENT"
-      )
-        return false;
-      throw error;
-    }))
-  )
-    return null;
-  return readJson<Operation>(resolve(directory, "active.json"));
+  return (await activeHostRequests())[0] ?? null;
 }
 
 export async function hostOutcome(
@@ -229,113 +366,145 @@ export async function launchHostRequest(
   eventId: string,
   resumeOnly: boolean,
   context?: HostContext,
+  threadRootId?: string | null,
 ) {
   await mkdir(execution, { recursive: true, mode: 0o700 });
-  const release = await lockfile.lock(directory);
+  const scope = {
+    agentId: agent.id,
+    roomId,
+    userId: agent.client.getSafeUserId(),
+    deviceId: agent.client.getDeviceId(),
+    ...(threadRootId !== undefined ? { threadRootId } : {}),
+  };
+  const sameMember = (op: Operation) =>
+    op.agentId === scope.agentId &&
+    op.roomId === roomId &&
+    op.userId === scope.userId &&
+    op.deviceId === scope.deviceId;
+  const legacyRoots = new Map<string, string | null | undefined>();
+  let release: (() => Promise<void>) | undefined;
   try {
-    const active = await activeHostRequest();
-    if (active) {
-      if (
-        active.agentId === agent.id &&
-        active.roomId === roomId &&
-        active.eventId === eventId
-      )
+    let pending: Queued[], running: Operation[], lastCreatedAt: number;
+    for (;;) {
+      release = await lockQueue();
+      const operations = await activeHostRequests();
+      if (operations.some((op) => sameRequest(op, agent.id, roomId, eventId)))
         return;
-      if (!context?.interactive)
-        throw new HostRequestError(
-          "助手正在处理另一条消息，请等待原任务结束。",
-        );
-      const queue = await queuedHostRequests();
-      const existing = queue.find(
-        (q) =>
-          q.agentId === agent.id &&
-          q.roomId === roomId &&
-          q.eventId === eventId,
+      const entries = await queueEntries();
+      lastCreatedAt = entries.at(-1)?.createdAt ?? 0;
+      const existing = entries.findLast((q) =>
+        sameRequest(q, agent.id, roomId, eventId),
       );
-      if (!existing) {
-        const item: Queued = {
-          id: randomUUID(),
-          agentId: agent.id,
-          userId: agent.client.getSafeUserId(),
-          deviceId: agent.client.getDeviceId(),
-          roomId,
-          eventId,
-          resumeOnly,
-          context,
-          state: "queued",
-          createdAt: Date.now(),
-          predecessor:
-            queue.findLast(
-              (q) => q.roomId === roomId && q.agentId === agent.id,
-            ) ??
-            (active.roomId === roomId && active.agentId === agent.id
-              ? active
-              : undefined),
-        };
-        await writeFileAtomic(
-          resolve(queueDirectory, `${item.id}.json`),
-          JSON.stringify(item),
-          { mode: 0o600 },
-        );
-      }
-      return;
+      if (existing && (!resumeOnly || existing.state !== "dispatched")) return;
+      pending = entries.filter(
+        (q) =>
+          sameMember(q) &&
+          ["queued", "paused", "dispatching"].includes(q.state),
+      );
+      running = operations.filter(sameMember);
+      const legacy = new Set(
+        [...pending, ...running]
+          .filter(
+            (op) =>
+              op.threadRootId === undefined && !legacyRoots.has(op.eventId),
+          )
+          .map((op) => op.eventId),
+      );
+      if (threadRootId === undefined || !legacy.size) break;
+      // Native reads may take time. Reacquire and recheck queue state afterwards.
+      await release();
+      release = undefined;
+      const { readExecutionThread } = await import("../src/message.js");
+      await Promise.all(
+        [...legacy].map(async (id) => {
+          legacyRoots.set(
+            id,
+            await readExecutionThread(agent.client, roomId, id),
+          );
+        }),
+      );
     }
+    const matches = (op: Operation) =>
+      (op.threadRootId ?? legacyRoots.get(op.eventId) ?? null) ===
+      (threadRootId ?? null);
+    const active = running.find(matches);
     const operation: Operation = {
       id: randomUUID(),
-      agentId: agent.id,
-      userId: agent.client.getSafeUserId(),
-      deviceId: agent.client.getDeviceId(),
-      roomId,
+      ...scope,
       eventId,
       resumeOnly,
       ...(context ? { context } : {}),
     };
-    const requestFile = resolve(directory, `${operation.id}.json`);
-    await writeFileAtomic(requestFile, JSON.stringify(operation), {
-      mode: 0o600,
-    });
-    const log = await open(
-      resolve(directory, `${operation.id}.log`),
-      "a",
-      0o600,
-    );
-    const child = x(
-      process.execPath,
-      [
-        "--import",
-        "tsx",
-        resolve(import.meta.dirname, "host-worker.ts"),
-        "--operation",
-        operation.id,
-      ],
-      {
-        persist: true,
-        nodeOptions: { cwd: root, stdio: ["ignore", log.fd, log.fd] },
-      },
-    );
-    child.process?.unref();
-    await log.close();
-    for (let attempt = 0; attempt < 100; attempt++) {
-      const [running, outcome] = await Promise.all([
-        activeHostRequest(),
-        readJson<Outcome>(resolve(directory, `${operation.id}.result.json`)),
-      ]);
-      if (outcome?.operationId === operation.id) {
-        if (outcome.error) throw new HostRequestError(outcome.error);
-        return;
-      }
-      if (running?.id === operation.id) return;
-      if (child.exitCode !== undefined || child.process?.exitCode !== null)
-        break;
-      await delay(50);
+    if (context?.interactive && !resumeOnly) {
+      const prior = pending.findLast(matches) ?? active;
+      const predecessor = prior && {
+        id: prior.id,
+        agentId: prior.agentId,
+        userId: prior.userId,
+        deviceId: prior.deviceId,
+        roomId: prior.roomId,
+        ...(prior.threadRootId !== undefined
+          ? { threadRootId: prior.threadRootId }
+          : {}),
+        eventId: prior.eventId,
+        resumeOnly: prior.resumeOnly,
+      };
+      await saveItem({
+        ...operation,
+        state: "queued",
+        createdAt: Math.max(Date.now(), lastCreatedAt + 1),
+        predecessor,
+      });
+      return;
     }
-    // 不终止未知启动状态的宿主，后续仍按原消息 / 回执核对。
-    throw new HostRequestError(
-      "宿主启动尚未确认，请查看原消息状态；未终止或替换原运行。",
-    );
+    if (active)
+      throw new HostRequestError("助手正在处理另一条消息，请等待原任务结束。");
+    await startWorker(operation);
   } finally {
-    await release();
+    await release?.();
   }
+}
+
+async function startWorker(operation: Operation) {
+  await mkdir(execution, { recursive: true, mode: 0o700 });
+  const requestFile = resolve(directory, `${operation.id}.json`);
+  await writeFileAtomic(requestFile, JSON.stringify(operation), {
+    mode: 0o600,
+  });
+  const log = await open(resolve(directory, `${operation.id}.log`), "a", 0o600);
+  const child = x(
+    process.execPath,
+    [
+      "--import",
+      "tsx",
+      resolve(import.meta.dirname, "host-worker.ts"),
+      "--operation",
+      operation.id,
+    ],
+    {
+      persist: true,
+      nodeOptions: { cwd: root, stdio: ["ignore", log.fd, log.fd] },
+    },
+  );
+  child.process?.unref();
+  await log.close();
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const [running, outcome] = await Promise.all([
+      lockedOperation(sessionDirectory(operation), sessionDirectory(operation)),
+      readJson<Outcome>(resolve(directory, `${operation.id}.result.json`)),
+    ]);
+    if (outcome?.operationId === operation.id) {
+      if (outcome.error) throw new HostRequestError(outcome.error);
+      return;
+    }
+    if (running?.id === operation.id) return;
+    if (child.exitCode !== undefined || child.process?.exitCode !== null) break;
+    await delay(50);
+  }
+  // 不终止未知启动状态的宿主，后续仍按原消息 / 回执核对。
+  throw new HostRequestError(
+    "宿主启动尚未确认，请查看原消息状态；未终止或替换原运行。",
+  );
 }
 
 export const main = defineCommand({
@@ -356,6 +525,8 @@ export const main = defineCommand({
       return;
     }
     let operation: Operation | null = null;
+    let claimed: Queued | undefined;
+    let ownsExecution = false;
     let agent: AgentProfile | undefined;
     let release: (() => Promise<void>) | undefined;
     const outcome: Outcome = {
@@ -378,9 +549,38 @@ export const main = defineCommand({
       ) {
         throw new HostRequestError("助手身份配置已改变，未派发或替换原运行。");
       }
-      release = await lockfile.lock(execution);
+      const session = sessionDirectory(operation);
+      await mkdir(session, { recursive: true, mode: 0o700 });
+      release = await lockfile.lock(session);
+      if (operation.queueId) {
+        const unlock = await lockQueue();
+        try {
+          const row = await readJson<Queued>(
+            resolve(queueDirectory, operation.queueId + ".json"),
+          );
+          // The same lock serializes acknowledgement of removal with the durable dispatch claim.
+          if (
+            !row ||
+            !sameRequest(
+              row,
+              operation.agentId,
+              operation.roomId,
+              operation.eventId,
+            ) ||
+            !["queued", "dispatching"].includes(row.state) ||
+            (row.retryAfter ?? 0) > Date.now()
+          )
+            return;
+          row.state = "dispatching";
+          await saveItem(row);
+          claimed = row;
+        } finally {
+          await unlock();
+        }
+      }
+      ownsExecution = true;
       await writeFileAtomic(
-        resolve(directory, "active.json"),
+        resolve(session, "active.json"),
         JSON.stringify(operation),
         { mode: 0o600 },
       );
@@ -389,6 +589,10 @@ export const main = defineCommand({
         event: operation.eventId,
         room: operation.roomId,
         resumeOnly: operation.resumeOnly,
+        retryAdmission: Boolean(claimed),
+        ...(operation.threadRootId !== undefined
+          ? { threadRootId: operation.threadRootId }
+          : {}),
         ...(operation.context ? { context: operation.context } : {}),
       });
     } catch (error) {
@@ -400,7 +604,7 @@ export const main = defineCommand({
     } finally {
       outcome.checkedAt = Date.now();
       try {
-        if (agent && operation) {
+        if (ownsExecution && agent && operation) {
           const job = jobLocation(
             agent.client,
             operation.roomId,
@@ -413,13 +617,39 @@ export const main = defineCommand({
             { mode: 0o600 },
           );
         }
+        if (claimed) {
+          if (outcome.result?.waitReason) {
+            claimed.state = "queued";
+            claimed.waitReason = outcome.result.waitReason;
+            claimed.capacity = outcome.result.capacity;
+            claimed.waitAttempts = (claimed.waitAttempts ?? 0) + 1;
+            claimed.retryAfter =
+              Date.now() + Math.min(claimed.waitAttempts * 3000, 15000);
+          } else {
+            claimed.state = "dispatched";
+            delete claimed.waitReason;
+            delete claimed.capacity;
+            delete claimed.waitAttempts;
+            delete claimed.context;
+            delete claimed.retryAfter;
+          }
+          await saveItem(claimed);
+        }
         await writeFileAtomic(
           resolve(directory, `${args.operation}.result.json`),
           JSON.stringify(outcome),
           { mode: 0o600 },
         );
       } finally {
-        await release?.();
+        if (release && operation) {
+          try {
+            await rm(resolve(sessionDirectory(operation), "active.json"), {
+              force: true,
+            });
+          } finally {
+            await release();
+          }
+        }
       }
     }
   },

@@ -55,6 +55,48 @@ export async function readHostActivity(
   }
 }
 
+/** Return tool identities only. An unidentified rejection must remain distinguishable from no rejection. */
+export function rejectedPermissionTools(
+  interactions: Array<{
+    decision?: string | { optionId?: string; action?: string };
+    options?: Array<{ optionId: string; kind: string }>;
+    details?: {
+      nativeMcpToolCall?: { server: string; tool: string };
+      _meta?: { claudeCode?: { toolName?: string } };
+    };
+  }>,
+) {
+  const result = new Set<string | null>();
+  for (const { decision, options, details } of interactions) {
+    const choice =
+      typeof decision === "object" && decision ? decision : undefined;
+    const kind =
+      choice?.optionId &&
+      options?.find((o) => o.optionId === choice.optionId)?.kind;
+    if (choice?.optionId && !kind) {
+      result.add(null);
+      continue;
+    }
+    if (
+      decision !== "deny" &&
+      kind !== "reject_once" &&
+      kind !== "reject_always" &&
+      choice?.action !== "decline" &&
+      choice?.action !== "cancel"
+    )
+      continue;
+    const native = details?.nativeMcpToolCall;
+    const name =
+      native?.server && native.tool
+        ? `mcp__${native.server}__${native.tool}`
+        : details?._meta?.claudeCode?.toolName;
+    result.add(
+      typeof name === "string" && /^[\w.-]{1,512}$/.test(name) ? name : null,
+    );
+  }
+  return [...result];
+}
+
 export async function sendHostControl(
   agent: MatrixClient,
   roomId: string,

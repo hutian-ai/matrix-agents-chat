@@ -73,6 +73,7 @@ export async function ensureRoom(
     aliasLocalpart: string;
     name: string;
     kind?: "direct" | "group" | "channel";
+    topic?: string;
   },
 ) {
   const domain = owner.getDomain();
@@ -88,6 +89,7 @@ export async function ensureRoom(
     ({ room_id: roomId } = await owner.createRoom({
       room_alias_name: options.aliasLocalpart,
       name: options.name,
+      ...(options.topic ? { topic: options.topic } : {}),
       visibility: Visibility.Private,
       preset: Preset.PrivateChat,
       creation_content: {

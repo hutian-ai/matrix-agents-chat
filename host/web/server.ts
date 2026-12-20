@@ -1,13 +1,24 @@
+import { readContextPage } from "../../src/context-history.js";
+import { chatChanges } from "./chat-changes.js";
+import { searchRoom } from "./room-search.js";
 import { watch } from "node:fs";
 import { access, readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { loadDotenv } from "c12";
 import { cleanEnv, port } from "envalid";
 import { H3, HTTPError, readBody, serve } from "h3";
-import { EventType, MatrixError, MsgType } from "matrix-js-sdk";
+import { EventType, MatrixError, MsgType, Method } from "matrix-js-sdk";
 import { staticMiddleware } from "srvx/static";
 import { loadLocalClient, loadLocalRoom } from "../../src/local.js";
-import { readHistory, sendMessage } from "../../src/message.js";
+import {
+  readHistory,
+  readHistoryThrough,
+  readThread,
+  threadOf,
+  executionThread,
+  readExecutionThread,
+  sendMessage,
+} from "../../src/message.js";
 import {
   assertPlaintextRoom,
   ensureRoom,
@@ -19,21 +30,26 @@ import {
 import {
   HostRequestError,
   inspectHostRequest,
+  deliverPreparedReply,
   jobLocation,
   type HostContext,
 } from "../dock-host.js";
 import {
-  activeHostRequest,
+  activeHostRequests,
+  legacyHostRequest,
   hostOutcome,
   launchHostRequest,
-  queuedHostRequests,
+  queueEntries,
   pumpHostQueue,
   changeQueuedRequest,
-  hostQueueState,
 } from "../host-worker.js";
 import { retrieveHostOutputs } from "../host-outputs.js";
 import { readHostRuntime } from "../host-runtime.js";
-import { readHostActivity, sendHostControl } from "../host-activity.js";
+import {
+  readHostActivity,
+  rejectedPermissionTools,
+  sendHostControl,
+} from "../host-activity.js";
 import {
   ensureManagedAgent,
   loadAgentProfiles,
@@ -190,6 +206,7 @@ async function main() {
         throw error;
       });
     if (
+      event.event_id !== body.eventId ||
       event.sender !== human.getSafeUserId() ||
       event.type !== EventType.RoomMessage ||
       event.content?.msgtype !== MsgType.Text ||
@@ -201,7 +218,42 @@ async function main() {
       roomId,
       "agentId" in body ? body.agentId : undefined,
     );
-    return { roomId, eventId: body.eventId, agent };
+    return { roomId, eventId: body.eventId, agent, source: event };
+  }
+
+  function checkingAdmission(
+    item: { state: string; waitReason?: string } | undefined,
+    activityState?: string,
+  ) {
+    return (
+      item?.state === "dispatching" &&
+      Boolean(item.waitReason) &&
+      (!activityState ||
+        activityState === "starting" ||
+        activityState === "queued")
+    );
+  }
+
+  const finishedStates = new Set([
+    "replied",
+    "skipped",
+    "completed",
+    "failed",
+    "cancelled",
+  ]);
+  function observedState(
+    job: Awaited<ReturnType<typeof inspectHostRequest>>,
+    outcome: Awaited<ReturnType<typeof hostOutcome>>,
+    removed: boolean,
+    queued: boolean,
+    running: boolean,
+  ) {
+    if (job?.replyEventId) return "replied";
+    if (job && finishedStates.has(job.state)) return job.state;
+    if (removed) return "cancelled";
+    if (queued) return "queued";
+    if (running) return "running";
+    return outcome?.result?.state ?? job?.state ?? "idle";
   }
 
   async function launch(
@@ -209,10 +261,19 @@ async function main() {
     roomId: string,
     eventId: string,
     resumeOnly: boolean,
+    threadRootId: string | null,
     context?: HostContext,
   ) {
     try {
-      await launchHostRequest(agent, roomId, eventId, resumeOnly, context);
+      await launchHostRequest(
+        agent,
+        roomId,
+        eventId,
+        resumeOnly,
+        context,
+        threadRootId,
+      );
+      if (context?.interactive && !resumeOnly) pump();
     } catch (error) {
       reject(
         409,
@@ -297,16 +358,22 @@ async function main() {
       body.description.length > 240
     )
       reject(400, "请输入有效的助手标识、名称与职责。");
+    const name = body.name.trim();
+    const registered = agents.find((profile) => profile.id === body.id);
+    if (
+      registered?.name === name &&
+      registered.description === body.description
+    )
+      return { agent: publicAgent(registered) };
     try {
       const agent = await ensureManagedAgent({
         id: body.id,
-        name: body.name.trim(),
+        name,
         description: body.description,
       });
-      agents = await loadAgentProfiles();
-      byUserId = new Map(
-        agents.map((profile) => [profile.client.getSafeUserId(), profile]),
-      );
+      // Concurrent registrations of different members must both stay visible.
+      agents = [...agents.filter((profile) => profile.id !== agent.id), agent];
+      byUserId.set(agent.client.getSafeUserId(), agent);
       return { agent: publicAgent(agent) };
     } catch {
       reject(
@@ -314,6 +381,16 @@ async function main() {
         "助手身份尚未确认，请检查受管身份与宿主配置；再次操作会核对原身份。",
       );
     }
+  });
+
+  const changes = await chatChanges(human, resolve(root, ".local"));
+  app.get("/api/chat/changes", (event) => {
+    const params = new URL(event.req.url).searchParams;
+    return changes.wait(
+      params.get("cursor") ?? "",
+      event.req.signal,
+      params.get("room") ?? undefined,
+    );
   });
 
   app.get("/api/rooms", async (event) => {
@@ -342,9 +419,23 @@ async function main() {
           "",
         );
         const kind = creation["org.hutian.agents-chat.kind"];
+        let topic: string | undefined;
+        if (kind === "channel") {
+          try {
+            topic = (await human.getStateEvent(id, EventType.RoomTopic, ""))
+              .topic;
+          } catch (error) {
+            if (!(
+              error instanceof MatrixError && error.errcode === "M_NOT_FOUND"
+            ))
+              throw error;
+          }
+        }
+
         return {
           id,
           name: await roomName(id),
+          ...(topic ? { topic } : {}),
           kind: kind === "direct" || kind === "channel" ? kind : "group",
           archived,
         };
@@ -372,12 +463,180 @@ async function main() {
     return setRoomArchived(human, roomId, body.archived);
   });
 
+  app.post("/api/rooms/search", async (event) => {
+    const body = await readBody<{
+      roomId?: unknown;
+      query?: unknown;
+      from?: unknown;
+    }>(event);
+    if (
+      typeof body?.query !== "string" ||
+      !body.query.trim() ||
+      body.query.length > 120 ||
+      (body.from !== undefined &&
+        (typeof body.from !== "string" || body.from.length > 4000))
+    )
+      reject(400, "搜索条件无效。");
+    const roomId = await requireRoom(body.roomId);
+    return searchRoom(
+      human,
+      byUserId,
+      roomId,
+      body.query.trim().toLowerCase(),
+      body.from,
+      event.req.signal,
+    );
+  });
+
+  app.post("/api/rooms/read", async (event) => {
+    const body = await readBody<{ roomId?: unknown; eventId?: unknown }>(event);
+    const roomId = await requireRoom(body?.roomId);
+    const id = body?.eventId;
+    if (typeof id !== "string" || !id.startsWith("$") || id.length > 500)
+      reject(400, "消息位置无效。");
+    const original = await human.fetchRoomEvent(roomId, id);
+    if (original.event_id !== id || original.type !== EventType.RoomMessage)
+      reject(404, "原消息不存在。");
+    await human.setRoomReadMarkersHttpRequest(roomId, id, undefined, id);
+    return { read: id };
+  });
+
+  async function readChatPreview(roomId: string) {
+    const userId = human.getSafeUserId();
+    const path = `/user/${encodeURIComponent(userId)}/rooms/${encodeURIComponent(roomId)}/account_data/m.fully_read`;
+    const [first, receipt] = await Promise.all([
+      readHistory(human, { roomId, limit: 8 }),
+      human.http
+        .authedRequest<{ event_id: string }>(Method.Get, path)
+        .catch((error) => {
+          if (error instanceof MatrixError && error.errcode === "M_NOT_FOUND")
+            return null;
+          throw error;
+        }),
+    ]);
+    let page = first;
+    let message: (typeof first.events)[number] | undefined;
+    let unread = 0;
+    let reachedReadPosition = false;
+    for (;;) {
+      for (const event of page.events) {
+        if (event.event_id === receipt?.event_id) reachedReadPosition = true;
+        const content = event.content;
+        if (
+          content?.msgtype !== MsgType.Text ||
+          typeof content.body !== "string" ||
+          !content.body.trim() ||
+          content["m.relates_to"]?.rel_type === "m.replace"
+        )
+          continue;
+        message ??= event;
+        // Sending a chat message also acknowledges the preceding conversation.
+        if (event.sender === userId) reachedReadPosition = true;
+        if (reachedReadPosition) return { message, unread };
+        if (++unread >= 100) return { message, unread }; // The badge displays 99+.
+      }
+      if (!page.nextCursor || !page.events.length) return { message, unread };
+      page = await readHistory(human, {
+        roomId,
+        from: page.nextCursor,
+        limit: 100,
+      });
+    }
+  }
+
+  app.post("/api/rooms/previews", async (event) => {
+    const body = await readBody<{ roomIds?: unknown }>(event);
+    if (
+      !Array.isArray(body?.roomIds) ||
+      !body.roomIds.every(
+        (id: unknown) =>
+          typeof id === "string" && id.startsWith("!") && id.length <= 500,
+      )
+    )
+      reject(400, "会话目录无效。");
+    const requested = new Set(body.roomIds);
+    const joined = await human.getJoinedRooms();
+    const roomIds = joined.joined_rooms.filter((id) => requested.has(id));
+    const previews: Record<
+      string,
+      {
+        text: string;
+        timestamp: number;
+        sender: string;
+        peers: string[];
+        unread?: number;
+        eventId: string;
+        attention?: "working" | "approval";
+      }
+    > = {};
+    const operations = await activeHostRequests();
+    for (let offset = 0; offset < roomIds.length; offset += 8) {
+      await Promise.all(
+        roomIds.slice(offset, offset + 8).map(async (roomId) => {
+          try {
+            const [{ message, unread }, membership] = await Promise.all([
+              readChatPreview(roomId),
+              human.getJoinedRoomMembers(roomId),
+            ]);
+            if (!message) return;
+            const peers = Object.entries(membership.joined)
+              .filter(([id]) => id !== human.getSafeUserId())
+              .map(
+                ([id, member]) =>
+                  byUserId.get(id)?.name ?? member.display_name ?? id,
+              );
+            let attention: "working" | "approval" | undefined;
+            for (const active of operations.filter(
+              (op) => op.roomId === roomId,
+            )) {
+              const agent = agents.find((a) => a.id === active.agentId);
+              const activity = agent
+                ? await readHostActivity(agent.client, roomId, active.eventId)
+                : null;
+              if (
+                activity?.interactions?.some(
+                  (i: { status: string }) => i.status === "pending",
+                )
+              ) {
+                attention = "approval";
+                break;
+              }
+              if (
+                !["completed", "failed", "cancelled"].includes(activity?.state)
+              )
+                attention = "working";
+            }
+            previews[roomId] = {
+              unread,
+              text: message.content.body
+                .replace(/\s+/gu, " ")
+                .trim()
+                .slice(0, 200),
+              timestamp: message.origin_server_ts,
+              eventId: message.event_id,
+              sender:
+                message.sender === human.getSafeUserId()
+                  ? "你"
+                  : (byUserId.get(message.sender)?.name ?? message.sender),
+              peers,
+              ...(attention ? { attention } : {}),
+            };
+          } catch {
+            // A room can leave the directory or become encrypted during this read.
+          }
+        }),
+      );
+    }
+    return previews;
+  });
+
   app.post("/api/rooms", async (event) => {
     const body = await readBody<{
       name?: unknown;
       transactionId?: unknown;
       agentIds?: unknown;
       kind?: unknown;
+      topic?: unknown;
     }>(event);
     if (
       !body ||
@@ -396,6 +655,13 @@ async function main() {
     ) {
       reject(400, "请选择要加入房间的助手。");
     }
+    if (
+      body.topic !== undefined &&
+      (body.kind !== "channel" ||
+        typeof body.topic !== "string" ||
+        body.topic.length > 240)
+    )
+      reject(400, "频道说明最多 240 字。");
     const invited = body.agentIds.map(configuredAgent);
     if (
       body.kind !== undefined &&
@@ -408,6 +674,9 @@ async function main() {
     const result = await ensureRoom(human, {
       aliasLocalpart: `web-${body.transactionId}`,
       name: body.name.trim(),
+      ...(typeof body.topic === "string" && body.topic.trim()
+        ? { topic: body.topic.trim() }
+        : {}),
       ...(body.kind === undefined
         ? {}
         : { kind: body.kind as "direct" | "group" | "channel" }),
@@ -471,16 +740,52 @@ async function main() {
     const roomId = await requireRoom(query.get("roomId"));
     const cursor = query.get("cursor");
     if (cursor && cursor.length > 4000) reject(400, "历史位置无效。");
+    const thread = query.get("thread");
+    if (thread !== null && (!thread.startsWith("$") || thread.length > 500))
+      reject(400, "讨论位置无效。");
+    const at = query.get("at");
+    if (at !== null && (!at.startsWith("$") || at.length > 500))
+      reject(400, "消息位置无效。");
+    async function readAnchor(id: string) {
+      const event = await human.fetchRoomEvent(roomId, id);
+      if (
+        event.event_id !== id ||
+        event.type !== EventType.RoomMessage ||
+        event.content?.msgtype !== MsgType.Text ||
+        typeof event.content?.body !== "string" ||
+        typeof event.sender !== "string" ||
+        typeof event.origin_server_ts !== "number" ||
+        (thread && id !== thread && threadOf(event) !== thread)
+      )
+        reject(404, "原消息不存在，或已撤回。");
+      return {
+        events: [
+          {
+            ...event,
+            event_id: id,
+            content: event.content,
+            sender: event.sender,
+            origin_server_ts: event.origin_server_ts,
+            unsigned: event.unsigned ?? {},
+          },
+        ],
+        nextCursor: null,
+      };
+    }
     const [page, name, membership] = await Promise.all([
-      readHistory(human, {
-        roomId,
-        limit: 100,
-        ...(cursor ? { from: cursor } : {}),
-      }),
+      at
+        ? readAnchor(at)
+        : thread
+          ? readThread(human, roomId, thread, 100, cursor ?? undefined)
+          : readHistory(human, {
+              roomId,
+              limit: 100,
+              ...(cursor ? { from: cursor } : {}),
+            }),
       roomName(roomId),
       human.getJoinedRoomMembers(roomId),
     ]);
-    const active = await activeHostRequest();
+    const operations = await activeHostRequests();
     const members = Object.entries(membership.joined).map(([id, member]) => ({
       id,
       name:
@@ -520,6 +825,8 @@ async function main() {
             ? "你"
             : (byUserId.get(event.sender)?.name ?? event.sender),
         agentId: byUserId.get(event.sender)?.id ?? null,
+        threadRootId: threadOf(event),
+        replyCount: event.unsigned?.["m.relations"]?.["m.thread"]?.count,
         replyTo:
           event.content["m.relates_to"]?.["m.in_reply_to"]?.event_id ?? null,
         attachments: Array.isArray(
@@ -531,66 +838,169 @@ async function main() {
           ? event.content["m.mentions"].user_ids
           : [],
       }));
-    const sources = [
-      ...new Set(
-        messages.flatMap((message) =>
-          message.sender === "human"
-            ? [message.id]
-            : message.agentId && message.replyTo
-              ? [message.replyTo]
-              : [],
-        ),
-      ),
-    ];
-    const jobs = await Promise.all(
-      sources.flatMap((eventId) =>
-        agents.map(async (agent) => {
-          const job = await inspectHostRequest(agent.client, roomId, eventId);
-          const outcome = await hostOutcome(agent.client, roomId, eventId);
-          const running =
-            active?.agentId === agent.id &&
-            active.roomId === roomId &&
-            active.eventId === eventId;
-          if (!job && !running && !outcome) return null;
-          return {
-            agentId: agent.id,
-            eventId,
-            runId: job?.runId ?? null,
-            instructionsVersion: job?.instructionsVersion ?? null,
-            instructionsLabel: job?.instructionsLabel ?? null,
-            instructionsSource: job?.instructionsSource ?? null,
-            runtimeLabel: job?.runtimeLabel ?? null,
-            nodeId: job?.nodeId ?? null,
-            provider: job?.provider ?? null,
-            model: job?.model ?? null,
-            config: job?.config ?? null,
-            state: running
-              ? "running"
-              : job &&
-                  [
-                    "replied",
-                    "skipped",
-                    "completed",
-                    "failed",
-                    "cancelled",
-                  ].includes(job.state)
-                ? job.state
-                : (outcome?.result?.state ?? job?.state ?? "idle"),
-            replyEventId: job?.replyEventId ?? null,
-            hasReceipt: job?.hasReceipt ?? false,
-            error:
-              job && ["replied", "skipped", "completed"].includes(job.state)
-                ? null
-                : (job?.error ??
-                  outcome?.error ??
-                  outcome?.result?.reason ??
-                  null),
-            checkedAt: outcome?.checkedAt ?? 0,
-            activity: await readHostActivity(agent.client, roomId, eventId),
-          };
-        }),
+    const allRoomQueue = (await queueEntries()).filter(
+      (op) => op.roomId === roomId,
+    );
+    const activeRows = allRoomQueue.filter((op) =>
+      ["queued", "paused", "dispatching"].includes(op.state),
+    );
+    const legacyRoots = new Map<string, string | null>();
+    const oldRows = [
+      ...operations.filter((op) => op.roomId === roomId),
+      ...activeRows,
+    ].filter((op) => op.threadRootId === undefined);
+    await Promise.all(
+      [...new Set(oldRows.map((op) => op.eventId))].map(async (id) => {
+        const root = await readExecutionThread(human, roomId, id);
+        if (root !== undefined) legacyRoots.set(id, root);
+      }),
+    );
+    const rootOf = (op: { threadRootId?: string | null; eventId: string }) =>
+      op.threadRootId === undefined
+        ? (legacyRoots.get(op.eventId) ?? null)
+        : op.threadRootId;
+    const inView = (op: {
+      roomId: string;
+      threadRootId?: string | null;
+      eventId: string;
+    }) =>
+      op.roomId === roomId &&
+      (!thread ||
+        rootOf(op) === thread ||
+        (op.threadRootId === undefined &&
+          messages.some(
+            (m) =>
+              m.id === op.eventId &&
+              (m.id === thread || m.threadRootId === thread),
+          )));
+    const roomQueue = allRoomQueue.filter(inView);
+    const checking = new Set<string>();
+    for (const q of roomQueue.filter(
+      (q) => q.state === "dispatching" && q.waitReason,
+    )) {
+      const owner = agents.find((a) => a.id === q.agentId);
+      if (owner) {
+        const activity = await readHostActivity(
+          owner.client,
+          roomId,
+          q.eventId,
+        );
+        if (checkingAdmission(q, activity?.state)) checking.add(q.id);
+      }
+    }
+    const sources = new Set(
+      messages.flatMap((message) =>
+        message.sender === "human"
+          ? [message.id]
+          : message.agentId && message.replyTo
+            ? [message.replyTo]
+            : [],
       ),
     );
+    const roomOperations = operations.filter(inView);
+    const pendingRows = roomQueue.filter((q) =>
+      ["paused", "queued", "dispatching"].includes(q.state),
+    );
+    const operationKey = (op: { agentId: string; eventId: string }) =>
+      JSON.stringify([op.agentId, op.eventId]);
+    const requests = new Map<
+      string,
+      { agent: AgentProfile; eventId: string }
+    >();
+    for (const eventId of sources) {
+      for (const agent of agents)
+        requests.set(operationKey({ agentId: agent.id, eventId }), {
+          agent,
+          eventId,
+        });
+    }
+    // A long-running request still owns its controls after its source scrolls off the history page.
+    for (const op of [...roomOperations, ...pendingRows]) {
+      const agent = agents.find((candidate) => candidate.id === op.agentId);
+      if (agent) requests.set(operationKey(op), { agent, eventId: op.eventId });
+    }
+    const jobs = await Promise.all(
+      [...requests.values()].map(async ({ agent, eventId }) => {
+        const job = await inspectHostRequest(agent.client, roomId, eventId);
+        const outcome = await hostOutcome(agent.client, roomId, eventId);
+        const running = operations.some(
+          (op) =>
+            op.agentId === agent.id &&
+            op.roomId === roomId &&
+            op.eventId === eventId,
+        );
+        const item = roomQueue.findLast(
+          (q) => q.agentId === agent.id && q.eventId === eventId,
+        );
+        const pending =
+          item &&
+          !finishedStates.has(job?.state ?? "") &&
+          (["queued", "paused"].includes(item.state) || checking.has(item.id));
+        const removed =
+          item?.state === "cancelled" && !finishedStates.has(job?.state ?? "");
+        if (!job && !running && !outcome && !removed) return null;
+        return {
+          agentId: agent.id,
+          eventId,
+          runId: job?.runId ?? null,
+          instructionsVersion: job?.instructionsVersion ?? null,
+          instructionsLabel: job?.instructionsLabel ?? null,
+          instructionsSource: job?.instructionsSource ?? null,
+          runtimeLabel: job?.runtimeLabel ?? null,
+          nodeId: job?.nodeId ?? null,
+          provider: job?.provider ?? null,
+          model: job?.model ?? null,
+          config: job?.config ?? null,
+          state: observedState(
+            job,
+            outcome,
+            removed,
+            Boolean(pending),
+            running,
+          ),
+          replyEventId: job?.replyEventId ?? null,
+          hasReceipt: job?.hasReceipt ?? false,
+          notSubmitted: job?.notSubmitted ?? false,
+          error:
+            job && ["replied", "skipped", "completed"].includes(job.state)
+              ? null
+              : (job?.error ??
+                outcome?.error ??
+                outcome?.result?.reason ??
+                null),
+          checkedAt: outcome?.checkedAt ?? 0,
+          activity:
+            pending || removed
+              ? null
+              : await readHostActivity(agent.client, roomId, eventId),
+        };
+      }),
+    );
+    const finished = new Set(
+      jobs.flatMap((job) =>
+        job && finishedStates.has(job.state) ? [operationKey(job)] : [],
+      ),
+    );
+    const activeOperations = roomOperations.filter(
+      (op) =>
+        !finished.has(operationKey(op)) &&
+        !roomQueue.some(
+          (q) =>
+            checking.has(q.id) &&
+            q.eventId === op.eventId &&
+            q.agentId === op.agentId,
+        ),
+    );
+    const active = activeOperations[0];
+    const legacy = !thread && !active && (await legacyHostRequest());
+    const displayedActive =
+      active || (legacy && legacy.roomId !== roomId ? legacy : null);
+    const activeView = (op: NonNullable<typeof displayedActive>) => ({
+      agentId: op.agentId,
+      roomId: op.roomId,
+      eventId: op.eventId,
+      threadRootId: rootOf(op),
+    });
     return {
       room: { id: roomId, name },
       members,
@@ -598,23 +1008,197 @@ async function main() {
       messages,
       jobs: jobs.filter((job) => job !== null),
       nextCursor: page.events.length ? page.nextCursor : null,
-      queue: (await queuedHostRequests())
-        .filter((q) => q.roomId === roomId)
+      queue: pendingRows
+        .filter(
+          (q) =>
+            (q.state !== "dispatching" || checking.has(q.id)) &&
+            !finished.has(operationKey(q)),
+        )
         .map((q) => ({
           id: q.id,
           eventId: q.eventId,
+          threadRootId: rootOf(q),
           agentId: q.agentId,
-          state: q.state,
+          state: checking.has(q.id) ? "queued" : q.state,
+          checking: checking.has(q.id),
+          capacity: q.capacity,
           createdAt: q.createdAt,
+          waitReason: q.waitReason,
         })),
-      active: active
-        ? {
-            agentId: active.agentId,
-            roomId: active.roomId,
-            eventId: active.eventId,
-          }
-        : null,
+      active: displayedActive ? activeView(displayedActive) : null,
+      actives: activeOperations.map(activeView),
     };
+  });
+
+  app.post("/api/member-history", async (event) => {
+    const body = await readBody<
+      Parameters<typeof readContextPage>[3] & {
+        link?: string;
+        roomName?: string;
+      }
+    >(event);
+    if (!body) reject(400, "请选择本轮消息。");
+    const { roomId, eventId, agent, source } = await messageId(body);
+    let room = roomId,
+      anchor = eventId;
+    if (body.link || body.roomName) {
+      if (body.link && body.roomName) reject(400, "请选择一个来源。");
+      const samePrivateAudience = async (id: string) => {
+        const [creation, members] = await Promise.all([
+          human.getStateEvent(id, EventType.RoomCreate, ""),
+          human.getJoinedRoomMembers(id),
+        ]);
+        return (
+          creation["org.hutian.agents-chat.kind"] === "direct" &&
+          Object.keys(members.joined).length === 2 &&
+          human.getSafeUserId() in members.joined &&
+          agent.client.getSafeUserId() in members.joined
+        );
+      };
+      const privateOnly = "跨会话原话仅支持双方相同的已授权私聊。";
+      if (!(await samePrivateAudience(roomId))) reject(403, privateOnly);
+      if (body.link) {
+        if (
+          typeof body.link !== "string" ||
+          !source.content?.body?.includes(body.link)
+        )
+          reject(403, "请在当前消息中指定原消息链接。");
+        const match = /^hutian:\/\/chat\/([^/]+)\/([^/?#]+)$/.exec(body.link);
+        if (!match) reject(400, "消息链接无效。");
+        room = await requireRoom(decodeURIComponent(match[1]!));
+        anchor = decodeURIComponent(match[2]!);
+        if (room === roomId || !anchor.startsWith("$"))
+          reject(400, "请使用当前会话内的查找。");
+      } else {
+        const name = body.roomName;
+        if (
+          typeof name !== "string" ||
+          !name.trim() ||
+          name.length > 80 ||
+          ![`「${name}」`, `“${name}”`, `"${name}"`].some((t) =>
+            source.content?.body?.includes(t),
+          )
+        )
+          reject(403, "请在提问中用引号明确指出旧私聊名称。");
+        const [viewerRooms, memberRooms] = await Promise.all([
+          human.getJoinedRooms(),
+          agent.client.getJoinedRooms(),
+        ]);
+        const joined = new Set(memberRooms.joined_rooms);
+        const matches = await Promise.all(
+          viewerRooms.joined_rooms
+            .filter((id) => id !== roomId && joined.has(id))
+            .map(async (id) =>
+              (await roomName(id)) === name && (await samePrivateAudience(id))
+                ? id
+                : null,
+            ),
+        );
+        const found = matches.filter((id): id is string => id !== null);
+        if (found.length !== 1)
+          reject(400, "没有唯一可确认的来源，请引用原消息链接。");
+        room = await requireRoom(found[0]);
+      }
+      await requireAgent(room, agent.id);
+      if (!(await samePrivateAudience(room))) reject(403, privateOnly);
+      if (body.roomName) {
+        let from: string | undefined;
+        const seen = new Set<string>();
+        for (;;) {
+          const page = await readHistory(agent.client, {
+            roomId: room,
+            limit: 100,
+            ...(from ? { from } : {}),
+          });
+          const latest = page.events.find(
+            (m) =>
+              m.content?.msgtype === MsgType.Text &&
+              !!source.origin_server_ts &&
+              m.origin_server_ts < source.origin_server_ts &&
+              !threadOf(m),
+          );
+          if (latest) {
+            const result = await readContextPage(
+              agent.client,
+              room,
+              latest.event_id,
+              body,
+              {
+                requestRoom: roomId,
+                requestEvent: eventId,
+                before: source.origin_server_ts!,
+              },
+            );
+            return {
+              ...result,
+              messages: result.messages.filter(
+                (m) => m.time < source.origin_server_ts!,
+              ),
+            };
+          }
+          if (!page.nextCursor || seen.has(page.nextCursor))
+            return { messages: [], nextCursor: null };
+          from = page.nextCursor;
+          seen.add(from);
+        }
+      }
+      const linked = await human.fetchRoomEvent(room, anchor);
+      if (
+        !linked.origin_server_ts ||
+        !source.origin_server_ts ||
+        linked.origin_server_ts > source.origin_server_ts
+      )
+        reject(403, "原消息不在本次可读取的时间内。");
+      // An explicit link grants access only to this source in the other room.
+      const m = await agent.client.fetchRoomEvent(room, anchor);
+      if (
+        m.event_id !== anchor ||
+        m.type !== EventType.RoomMessage ||
+        m.content?.msgtype !== MsgType.Text ||
+        typeof m.content.body !== "string"
+      )
+        reject(404, "来源不可用。");
+      const start =
+        typeof body.offset === "number" &&
+        Number.isSafeInteger(body.offset) &&
+        body.offset >= 0
+          ? body.offset
+          : 0;
+      return {
+        messages: [
+          {
+            id: anchor,
+            author: m.sender,
+            time: m.origin_server_ts,
+            text: m.content.body.slice(start, start + 5000),
+            offset: start,
+            length: m.content.body.length,
+            truncated: start + 5000 < m.content.body.length,
+          },
+        ],
+        nextCursor: null,
+      };
+    }
+    return readContextPage(agent.client, room, anchor, body);
+  });
+
+  app.get("/api/context-history", async (event) => {
+    const query = new URL(event.req.url).searchParams;
+    const roomId = await requireRoom(query.get("roomId"));
+    const eventId = query.get("eventId");
+    if (!eventId?.startsWith("$") || eventId.length > 500)
+      reject(400, "请选择原消息。");
+    const source = await human.fetchRoomEvent(roomId, eventId);
+    if (
+      source.event_id !== eventId ||
+      source.type !== EventType.RoomMessage ||
+      source.content?.msgtype !== MsgType.Text ||
+      source.sender !== human.getSafeUserId()
+    )
+      reject(404, "原消息不可读取。");
+    const thread = await executionThread(human, roomId, source);
+    const history = await readHistoryThrough(human, roomId, eventId, thread);
+    return { messageIds: history.map((message) => message.event_id) };
   });
 
   app.get("/api/message", async (event) => {
@@ -625,6 +1209,7 @@ async function main() {
       reject(400, "请选择原消息。");
     const message = await human.fetchRoomEvent(roomId, eventId);
     if (
+      message.event_id !== eventId ||
       message.type !== EventType.RoomMessage ||
       message.content?.msgtype !== MsgType.Text ||
       typeof message.content.body !== "string"
@@ -632,6 +1217,7 @@ async function main() {
       reject(404, "原消息不可读取。");
     return {
       id: message.event_id,
+      threadRootId: threadOf(message) ?? null,
       text: message.content.body,
       sender: message.sender,
       isOwn: message.sender === human.getSafeUserId(),
@@ -648,6 +1234,7 @@ async function main() {
       text?: unknown;
       transactionId?: unknown;
       replyTo?: unknown;
+      threadRootId?: unknown;
       uploadIds?: unknown;
       mentionedAgentIds?: unknown;
     }>(event);
@@ -687,6 +1274,13 @@ async function main() {
     ) {
       reject(400, "请选择有效的引用消息。");
     }
+    if (
+      body.threadRootId !== undefined &&
+      (typeof body.threadRootId !== "string" ||
+        !body.threadRootId.startsWith("$") ||
+        body.threadRootId.length > 500)
+    )
+      reject(400, "讨论位置无效。");
     if (typeof body.replyTo === "string") {
       const target = await human
         .fetchRoomEvent(roomId, body.replyTo)
@@ -726,6 +1320,9 @@ async function main() {
       transactionId: body.transactionId,
       attachments,
       mentionedUserIds: mentioned.map((a) => a.client.getSafeUserId()),
+      ...(typeof body.threadRootId === "string"
+        ? { threadRootId: body.threadRootId }
+        : {}),
       ...(body.replyTo === undefined ? {} : { replyTo: body.replyTo }),
     });
     return { eventId: sent.event_id };
@@ -733,7 +1330,7 @@ async function main() {
 
   app.post("/api/agent", async (event) => {
     const body = await readBody<{ context?: unknown }>(event);
-    const { roomId, eventId, agent } = await messageId(body);
+    const { roomId, eventId, agent, source } = await messageId(body);
     let context: HostContext | undefined;
     if (body && body.context !== undefined) {
       if (
@@ -746,6 +1343,8 @@ async function main() {
               "toolBridgeUrl",
               "toolBridgeToken",
               "material",
+              "sessionScopeVersion",
+              "chatHistoryMode",
               "nodeId",
               "provider",
               "model",
@@ -759,6 +1358,7 @@ async function main() {
               "timeoutMs",
               "executionMode",
               "silentNoUpdate",
+              "deliveryKeyHash",
               "interactive",
             ].includes(key),
         )
@@ -829,6 +1429,18 @@ async function main() {
         !/^[a-f0-9]{64}$/.test(context.toolBridgeToken)
       )
         reject(400, "工具授权无效。");
+      if (
+        context.chatHistoryMode !== undefined &&
+        (!["direct", "shared"].includes(context.chatHistoryMode) ||
+          !context.toolBridgeToken ||
+          !context.sessionScopeVersion)
+      )
+        reject(400, "会话历史配置无效。");
+      if (
+        context.sessionScopeVersion !== undefined &&
+        !/^[0-9a-f]{64}$/u.test(context.sessionScopeVersion)
+      )
+        reject(400, "会话资源范围版本无效。");
       if (context.nodeId && !/^[\da-f-]{36}$/u.test(context.nodeId))
         reject(400, "请选择有效设备。");
       if (
@@ -837,20 +1449,69 @@ async function main() {
       )
         reject(400, "请选择有效执行连接。");
     }
-    return launch(agent, roomId, eventId, false, context);
+    return launch(
+      agent,
+      roomId,
+      eventId,
+      false,
+      await executionThread(human, roomId, source),
+      context,
+    );
   });
+  app.post("/api/agent/deliver", async (event) => {
+    const body = await readBody<Record<string, unknown>>(event);
+    const { roomId, eventId, agent } = await messageId(body);
+    if (
+      !body ||
+      typeof body.token !== "string" ||
+      !/^[a-f0-9]{64}$/.test(body.token) ||
+      typeof body.text !== "string" ||
+      !body.text.trim() ||
+      Buffer.byteLength(body.text) > 48000 ||
+      typeof body.runId !== "string"
+    )
+      reject(400, "交付请求格式有误。");
+    return deliverPreparedReply(
+      agent.client,
+      roomId,
+      eventId,
+      body.runId,
+      body.token,
+      body.text,
+    );
+  });
+
   app.post("/api/agent/resume", async (event) => {
-    const { roomId, eventId, agent } = await messageId(await readBody(event));
+    const { roomId, eventId, agent, source } = await messageId(
+      await readBody(event),
+    );
     const job = await inspectHostRequest(agent.client, roomId, eventId);
     if (!job) reject(409, "没有原任务记录，未发起新运行。");
+    if (job.notSubmitted) reject(409, job.error ?? "本条请求未提交执行。");
     if (!job.hasReceipt)
       reject(409, "原请求尚无 Dock 回执，无法确认执行状态；未重新派发。");
-    return launch(agent, roomId, eventId, true);
+    return launch(
+      agent,
+      roomId,
+      eventId,
+      true,
+      job.threadRootId ?? threadOf(source) ?? null,
+    );
   });
   // Observe only the original run's activity; no Matrix history polling per delta.
   app.get("/api/agent/activity-changes", async (event) => {
     const query = Object.fromEntries(new URL(event.req.url).searchParams);
     const { roomId, eventId, agent } = await messageId(query);
+    if (query.view === "rejected-tools") {
+      const activity = await readHostActivity(agent.client, roomId, eventId);
+      if (activity && activity.runId !== query.runId)
+        reject(404, "原运行不可读取。");
+      return {
+        rejectedTools: activity
+          ? rejectedPermissionTools(activity.interactions ?? [])
+          : null,
+      };
+    }
     const job = await inspectHostRequest(agent.client, roomId, eventId);
     if (!job || job.runId !== query.runId) reject(404, "原运行不可读取。");
     const { directory } = jobLocation(agent.client, roomId, eventId);
@@ -938,8 +1599,16 @@ async function main() {
         },
         body.kind === "steer"
           ? async () => {
+              const job = await inspectHostRequest(
+                agent.client,
+                roomId,
+                eventId,
+              );
               await sendMessage(human, {
                 roomId,
+                ...(job?.threadRootId
+                  ? { threadRootId: job.threadRootId }
+                  : {}),
                 text: body.text as string,
                 transactionId: `steer-${body.operationId}`,
                 replyTo: eventId,
@@ -971,6 +1640,7 @@ async function main() {
       roomId,
       body.action as "cancel" | "start",
     );
+    if (body.action === "start") pump();
     return { accepted: true };
   });
   app.post("/api/uploads", async (event) => {
@@ -1084,13 +1754,22 @@ async function main() {
   });
   app.get("/api/agent/status", async (event) => {
     const query = new URL(event.req.url).searchParams;
-    const { roomId, eventId, agent } = await messageId({
+    const { roomId, eventId, agent, source } = await messageId({
       roomId: query.get("roomId"),
       eventId: query.get("eventId"),
       agentId: query.get("agentId"),
     });
     const job = await inspectHostRequest(agent.client, roomId, eventId);
-    const active = await activeHostRequest();
+    const operations = (await activeHostRequests()).filter(
+      (op) => op.agentId === agent.id && op.roomId === roomId,
+    );
+    const active = operations.find((op) => op.eventId === eventId);
+    const threadRootId =
+      operations.length && !active
+        ? job
+          ? (job.threadRootId ?? threadOf(source) ?? null)
+          : await executionThread(human, roomId, source)
+        : null;
     const outcome = await hostOutcome(agent.client, roomId, eventId);
     const own =
       active?.roomId === roomId &&
@@ -1099,6 +1778,15 @@ async function main() {
     const activity = own
       ? await readHostActivity(agent.client, roomId, eventId)
       : null;
+    const item = (await queueEntries()).findLast(
+      (q) =>
+        q.roomId === roomId && q.eventId === eventId && q.agentId === agent.id,
+    );
+    const finished = finishedStates.has(job?.state ?? "");
+    const checking = !finished && checkingAdmission(item, activity?.state);
+    const queued =
+      !finished &&
+      (checking || item?.state === "queued" || item?.state === "paused");
     const pendingPermissions = (activity?.interactions ?? [])
       .filter((request: { status: string }) => request.status === "pending")
       .map((request: { id: string; title: string }) => ({
@@ -1115,44 +1803,40 @@ async function main() {
                 outcome?.error ??
                 outcome?.result?.reason ??
                 null),
-            state: own
-              ? "running"
-              : [
-                    "replied",
-                    "skipped",
-                    "completed",
-                    "failed",
-                    "cancelled",
-                  ].includes(job.state)
-                ? job.state
-                : (outcome?.result?.state ?? job.state),
+            state: observedState(
+              job,
+              outcome,
+              item?.state === "cancelled",
+              queued,
+              own,
+            ),
           }
         : null,
-      active: own,
-      busy: Boolean(active),
+      active: own && !checking && !finished,
+      busy:
+        Boolean(active) ||
+        operations.some(
+          (op) =>
+            op.threadRootId === undefined || op.threadRootId === threadRootId,
+        ),
       checkedAt: outcome?.checkedAt ?? null,
       error: outcome?.error ?? null,
       pendingPermissions,
-      queueState: await hostQueueState(agent.id, roomId, eventId),
-      queued: (await queuedHostRequests()).some(
-        (q) =>
-          q.roomId === roomId &&
-          q.eventId === eventId &&
-          q.agentId === agent.id,
-      ),
+      queueState: finished ? null : checking ? "queued" : (item?.state ?? null),
+      queued,
     };
   });
   let pumping = false;
-  setInterval(() => {
-    if (!pumping) {
-      pumping = true;
-      void pumpHostQueue()
-        .catch(() => {})
-        .finally(() => {
-          pumping = false;
-        });
-    }
-  }, 3000).unref();
+  function pump() {
+    if (pumping) return;
+    pumping = true;
+    void pumpHostQueue()
+      .catch(() => {})
+      .finally(() => {
+        pumping = false;
+      });
+  }
+  setInterval(pump, 3000).unref();
   app.all("/api/**", () => reject(404, "接口不存在。"));
   const assets = staticMiddleware({ dir: directory, dotfiles: false });
   app.all("/**", (event) =>
@@ -1174,6 +1858,7 @@ async function main() {
     process.once(signal, () => {
       if (closing) return;
       closing = true;
+      changes.close();
       void server.close(true).then(() => process.exit(0));
     });
 }
