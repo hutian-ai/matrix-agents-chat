@@ -25,7 +25,7 @@
 
 The user explicitly authorized continuous completion of this project and pushing the finished source, superseding per-stage pauses for this delivery. They explicitly selected keeping GitHub private. Keep meaningful stage commits, complete real-use verification and push the existing repository without changing visibility. Do not publish npm, a public Release or an X post.
 
-The current product includes native Matrix communication, a local multi-room / multi-Agent web client, human-directed handoff, independent Docker setup, passwordless Application Service identity provisioning, CLI identity profiles and optional Harness Dock execution. Long-term hutian world, project management, memory and autonomous collaboration remain external concerns.
+The current product includes native Matrix communication, a local multi-room / multi-Agent web client, human-directed handoff, independent Docker setup, passwordless Application Service identity provisioning, CLI identity profiles and optional Harness Dock execution. Long-term collaboration, project management, memory and autonomous collaboration remain the responsibility of host applications such as Hutian OS.
 
 Web execution uses an independent host worker so web process failure does not close the Dock application connection. Preserve original job / receipt hashes; never replay an unknown execution. Worker / Dock failure still requires observing the original result and may be terminal; do not promise arbitrary process failures preserve model execution.
 

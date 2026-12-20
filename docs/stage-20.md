@@ -6,14 +6,14 @@
 
 可选宿主通过官方 Dock SDK 接收真实公开事件、原生审批／表单请求、steer 与 cancel，原运行结束后收回输出。新 `dock-runtime.mjs` 可以由宿主直接运行，也导出 `runExecution({ permissionHandler })` 给可信调用方保留自己的审批策略；HTTP 调用方不能选择该处理器的代码或路径。原生权限默认值不改变。
 
-此能力不依赖 hutian-world、业务 PostgreSQL 或 DBOS。现有独立 Matrix 安装与 Dock 应用连接即可使用；通信核心没有加入 Dock 或业务模型依赖。新增 Dock 客户端仅是可选 examples 宿主的开发依赖。
+此能力不依赖 Hutian OS、业务 PostgreSQL 或 DBOS。现有独立 Matrix 安装与 Dock 应用连接即可使用；通信核心没有加入 Dock 或业务模型依赖。新增 Dock 客户端仅是可选 examples 宿主的开发依赖。
 
 ```sh
 pnpm install
 pnpm web
 ```
 
-示例网页仍保留原来的人工选择消息回复流程。消费新增能力的应用先发真实 Matrix 消息，再调用本机 `/api/agent`，在 context 中明确传 `interactive: true`、`executionMode: "task"` 与 bounded `timeoutMs`；可使用宿主默认设备或传已授权 node/provider。当前 hutian-world 页面已完整消费该契约；示例网页本轮未复制一套新的聊天 UI。
+示例网页仍保留原来的人工选择消息回复流程。消费新增能力的应用先发真实 Matrix 消息，再调用本机 `/api/agent`，在 context 中明确传 `interactive: true`、`executionMode: "task"` 与 bounded `timeoutMs`；可使用宿主默认设备或传已授权 node/provider。当前 Hutian OS 页面已完整消费该契约；示例网页本轮未复制一套新的聊天 UI。
 
 | 接口 | 含义 |
 | --- | --- |
@@ -55,7 +55,7 @@ TypeScript、SDK build 和 Vite build；真实工作公开活动、拒绝、允�
 
 可选宿主保存并透传请求中的 `model` 和白名单 `config`（effort／serviceTier）；请求、持久队列、job 和 Dock receipt 保持同一快照。会话复用键加入这些设置，防止新模型／等级继续使用不兼容的旧原生 session。宿主只保证传递，不把上游发现能力等同于设备实际应用；本轮 Hutian 只开放已核对的 Codex model／effort，服务档位不开放修改。
 
-通过 hutian-world 真实 UI 点名 Mac 与 Windows 两位成员，分别以 Astra/low、Sol/medium 完成原生平台命令。排队后修改会话配置，排队工作仍以原 Astra/low 执行；停止、补充和原消息派发恢复沿原标识完成。实际证据在根 `.local/composer-config-20261115/`，详情见 Hutian 当日验收记录。Matrix 类型检查已通过；独立示例网页未复制 Hutian 新输入框，未新增测试工程或公开发布。
+通过 Hutian OS 真实 UI 点名 Mac 与 Windows 两位成员，分别以 Astra/low、Sol/medium 完成原生平台命令。排队后修改会话配置，排队工作仍以原 Astra/low 执行；停止、补充和原消息派发恢复沿原标识完成。实际证据在根 `.local/composer-config-20261115/`，详情见 Hutian 当日验收记录。Matrix 类型检查已通过；独立示例网页未复制 Hutian 新输入框，未新增测试工程或公开发布。
 
 ## 11 月 16 日：空状态快照与频道读取
 
