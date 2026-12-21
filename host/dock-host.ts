@@ -40,6 +40,7 @@ interface Job {
   replyEventId?: string;
   deliveryError?: string;
   deliveryKeyHash?: string;
+  originalDelivery?: true;
   silentNoUpdate?: boolean;
   skipped?: boolean;
   connectionFile?: "dock-client.json";
@@ -184,6 +185,7 @@ export interface HostContext {
     nativeMemory?: "disabled";
   };
   deliveryKeyHash?: string;
+  originalDelivery?: true;
   silentNoUpdate?: boolean;
   executionMode?: "text" | "task";
   timeoutMs?: number;
@@ -227,7 +229,7 @@ export async function deliverPreparedReply(
   eventId: string,
   runId: string,
   token: string,
-  text: string,
+  text: string | null,
 ) {
   const { directory, scope } = jobLocation(agent, roomId, eventId);
   const release = await lockfile.lock(directory);
@@ -238,6 +240,7 @@ export async function deliverPreparedReply(
       job.scope !== scope ||
       job.agentDeviceId !== agent.getDeviceId() ||
       job.runId !== runId ||
+      Boolean(job.originalDelivery) !== (text === null) ||
       job.deliveryKeyHash !== createHash("sha256").update(token).digest("hex")
     )
       throw new HostRequestError("当前运行未授权交付。");
@@ -245,8 +248,21 @@ export async function deliverPreparedReply(
     if (!job.skipped && !(await exists(resolve(directory, "reply.json"))))
       throw new HostRequestError("原运行的回复仍在准备。");
     const file = resolve(directory, "delivery.json");
-    if (!(await exists(file)))
-      await writeFileAtomic(file, JSON.stringify({ text }), { mode: 0o600 });
+    if (!(await exists(file))) {
+      const content =
+        text ??
+        JSON.parse(await readFile(resolve(directory, "reply.json"), "utf8"))
+          .text;
+      if (
+        typeof content !== "string" ||
+        !content.trim() ||
+        Buffer.byteLength(content) > 48000
+      )
+        throw new HostRequestError("没有可确认的原始回复。");
+      await writeFileAtomic(file, JSON.stringify({ text: content }), {
+        mode: 0o600,
+      });
+    }
     const frozen = JSON.parse(await readFile(file, "utf8"));
     const sent = await sendMessage(agent, {
       roomId,
@@ -365,6 +381,7 @@ export async function inspectHostRequest(
     config: job.config,
     notSubmitted,
     hasReceipt: await exists(`${directory}/dock-receipt.json`),
+    ...(prepared && job.deliveryKeyHash ? { awaitingDelivery: true } : {}),
     interactive: job.interactive === true,
     threadRootId: job.threadRootId,
   };
@@ -585,6 +602,7 @@ export async function runHostRequest(args: {
       }
       if (args.context?.deliveryKeyHash)
         job.deliveryKeyHash = args.context.deliveryKeyHash;
+      if (args.context?.originalDelivery) job.originalDelivery = true;
       job.silentNoUpdate = args.context?.silentNoUpdate === true;
       // Tasks use the same native execution bridge as conversations. Native
       // Harness policy decides permissions; no application tool whitelist.

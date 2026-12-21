@@ -1394,12 +1394,18 @@ async function main() {
               "executionMode",
               "silentNoUpdate",
               "deliveryKeyHash",
+              "originalDelivery",
               "interactive",
             ].includes(key),
         )
       )
         reject(400, "执行上下文格式有误。");
       context = body.context as HostContext;
+      if (
+        context.originalDelivery !== undefined &&
+        (context.originalDelivery !== true || !context.deliveryKeyHash)
+      )
+        reject(400, "原回复交付设置无效。");
       if (
         context.config !== undefined &&
         (!context.config ||
@@ -1441,9 +1447,13 @@ async function main() {
         reject(400, "执行等待时间超出允许范围。");
       for (const [key, value] of Object.entries(context).filter(
         ([key]) =>
-          !["timeoutMs", "silentNoUpdate", "interactive", "config"].includes(
-            key,
-          ),
+          ![
+            "timeoutMs",
+            "silentNoUpdate",
+            "interactive",
+            "config",
+            "originalDelivery",
+          ].includes(key),
       ))
         if (
           typeof value !== "string" ||
@@ -1500,9 +1510,11 @@ async function main() {
       !body ||
       typeof body.token !== "string" ||
       !/^[a-f0-9]{64}$/.test(body.token) ||
-      typeof body.text !== "string" ||
-      !body.text.trim() ||
-      Buffer.byteLength(body.text) > 48000 ||
+      (body.original === true
+        ? body.text !== undefined
+        : typeof body.text !== "string" ||
+          !body.text.trim() ||
+          Buffer.byteLength(body.text) > 48000) ||
       typeof body.runId !== "string"
     )
       reject(400, "交付请求格式有误。");
@@ -1512,7 +1524,7 @@ async function main() {
       eventId,
       body.runId,
       body.token,
-      body.text,
+      body.original === true ? null : (body.text as string),
     );
   });
 
@@ -1883,6 +1895,7 @@ async function main() {
           }
         : null,
       active: own && !checking && !finished,
+      checkingAdmission: own && checking,
       busy:
         Boolean(active) ||
         operations.some(

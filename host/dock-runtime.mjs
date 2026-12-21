@@ -862,11 +862,12 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
     )
       throw new Error("image_input_unsupported");
     admissionCall = "prepare";
-    const workspaceOutput =
+    const job =
       input.provider === "dsh" &&
-      Boolean(
-        (await optionalRecord(resolve(directory, "job.json")))?.deliveryKeyHash,
-      );
+      (await optionalRecord(resolve(directory, "job.json")));
+    const workspaceOutput = Boolean(
+      job && job.deliveryKeyHash && !job.originalDelivery,
+    );
     const prepared = await peer.request("prepare", {
       runId: input.runId,
       ...(workspaceOutput ? { workspaceOutput: true } : {}),

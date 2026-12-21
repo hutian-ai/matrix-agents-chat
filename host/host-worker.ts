@@ -11,6 +11,7 @@ import { type MatrixClient } from "matrix-js-sdk";
 import { loadAgentProfiles, type AgentProfile } from "./agents.js";
 import {
   HostRequestError,
+  inspectHostRequest,
   jobLocation,
   runHostRequest,
   type HostResult,
@@ -225,11 +226,14 @@ export async function pumpHostQueue() {
       if (blocked) continue;
       let context = item.context;
       if (previous) {
-        const outcome = await hostOutcome(
+        const previousJob = await inspectHostRequest(
           agent.client,
           previous.roomId,
           previous.eventId,
         );
+        const outcome = previousJob?.replyEventId
+          ? { result: previousJob }
+          : await hostOutcome(agent.client, previous.roomId, previous.eventId);
         if (!["replied", "skipped"].includes(outcome?.result?.state ?? "")) {
           item.state = "paused";
           await saveItem(item);
