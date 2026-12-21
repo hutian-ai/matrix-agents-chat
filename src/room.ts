@@ -6,6 +6,8 @@ import {
   type MatrixClient,
 } from "matrix-js-sdk";
 
+// A linked room has its own membership and timeline. Its origin grants no access.
+export const parentRoomField = "org.hutian.agents-chat.parent_room_id";
 const archivedRoomTag = "org.hutian.agents-chat.archived";
 
 /** Per-user directory preference; membership and message history stay intact. */
@@ -74,6 +76,7 @@ export async function ensureRoom(
     name: string;
     kind?: "direct" | "group" | "channel";
     topic?: string;
+    parentRoomId?: string;
   },
 ) {
   const domain = owner.getDomain();
@@ -94,10 +97,25 @@ export async function ensureRoom(
       preset: Preset.PrivateChat,
       creation_content: {
         "m.federate": false,
+        ...(options.parentRoomId
+          ? { [parentRoomField]: options.parentRoomId }
+          : {}),
         "org.hutian.agents-chat.kind": options.kind ?? "group",
       },
     }));
     created = true;
+  }
+  if (!created && options.parentRoomId) {
+    const creation = await owner.getStateEvent(
+      roomId,
+      EventType.RoomCreate,
+      "",
+    );
+    if (
+      creation[parentRoomField] !== options.parentRoomId ||
+      creation["org.hutian.agents-chat.kind"] !== options.kind
+    )
+      throw new Error("ROOM_ORIGIN_MISMATCH");
   }
   const joinRules = await owner.getStateEvent(
     roomId,

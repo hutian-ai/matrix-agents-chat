@@ -22,6 +22,7 @@ import {
 import {
   assertPlaintextRoom,
   ensureRoom,
+  parentRoomField,
   inviteMember,
   joinRoom,
   isRoomArchived,
@@ -99,7 +100,7 @@ async function main() {
         throw new Error("宿主允许的发送者与网页使用的账号不一致。");
     }
   }
-  let byUserId = new Map(
+  const byUserId = new Map(
     agents.map((agent) => [agent.client.getSafeUserId(), agent]),
   );
 
@@ -436,6 +437,9 @@ async function main() {
           id,
           name: await roomName(id),
           ...(topic ? { topic } : {}),
+          ...(typeof creation[parentRoomField] === "string"
+            ? { parentRoomId: creation[parentRoomField] }
+            : {}),
           kind: kind === "direct" || kind === "channel" ? kind : "group",
           archived,
         };
@@ -637,6 +641,7 @@ async function main() {
       agentIds?: unknown;
       kind?: unknown;
       topic?: unknown;
+      parentRoomId?: unknown;
     }>(event);
     if (
       !body ||
@@ -670,9 +675,29 @@ async function main() {
       reject(400, "请选择私聊、群聊或频道。");
     if (body.kind === "direct" && invited.length !== 1)
       reject(400, "私聊只能选择一位助手。");
+    const parentRoomId =
+      body.parentRoomId === undefined
+        ? undefined
+        : await requireRoom(body.parentRoomId);
+    if (parentRoomId) {
+      const [parent, members] = await Promise.all([
+        human.getStateEvent(parentRoomId, EventType.RoomCreate, ""),
+        human.getJoinedRoomMembers(parentRoomId),
+      ]);
+      if (
+        parent[parentRoomField] ||
+        invited.some(
+          (a) => !Object.hasOwn(members.joined, a.client.getSafeUserId()),
+        )
+      )
+        reject(409, "来源房间或成员已变化，请重新选择。");
+    }
     // 固定别名使创建超时后的重试回到原房间；邀请、接受邀请也可继续完成。
     const result = await ensureRoom(human, {
-      aliasLocalpart: `web-${body.transactionId}`,
+      aliasLocalpart: parentRoomId
+        ? `web-linked-${body.transactionId}`
+        : `web-${body.transactionId}`,
+      ...(parentRoomId ? { parentRoomId } : {}),
       name: body.name.trim(),
       ...(typeof body.topic === "string" && body.topic.trim()
         ? { topic: body.topic.trim() }
@@ -686,7 +711,13 @@ async function main() {
       await inviteMember(human, result.roomId, agent.client.getSafeUserId());
       await joinRoom(agent.client, result.roomId);
     }
-    return { room: { id: result.roomId, name: await roomName(result.roomId) } };
+    return {
+      room: {
+        id: result.roomId,
+        name: await roomName(result.roomId),
+        ...(parentRoomId ? { parentRoomId } : {}),
+      },
+    };
   });
 
   app.post("/api/members", async (event) => {
@@ -713,6 +744,9 @@ async function main() {
       room: {
         id: roomId,
         name,
+        ...(typeof creation[parentRoomField] === "string"
+          ? { parentRoomId: creation[parentRoomField] }
+          : {}),
         kind: kind === "direct" || kind === "channel" ? kind : "group",
       },
       members: Object.entries(membership.joined).map(([id, member]) => ({
