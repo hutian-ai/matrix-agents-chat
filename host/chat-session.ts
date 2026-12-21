@@ -25,7 +25,7 @@ async function optionalJson(path: string) {
 }
 
 // Called under the worker's agent/room/thread lock. Model, effort and persona
-// are supplied anew on each turn. All other settings stay isolated by default.
+// can change without starting a new session. All other settings stay isolated by default.
 export async function chatSessionKey(
   jobs: string,
   owner: Owner,

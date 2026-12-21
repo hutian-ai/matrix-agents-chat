@@ -205,6 +205,7 @@ export interface HostContext {
   executionMode?: "text" | "task";
   timeoutMs?: number;
   instructions?: string;
+  turnInstructions?: string;
   instructionsVersion?: string;
   instructionsLabel?: string;
   instructionsSource?: string;
@@ -840,11 +841,34 @@ export async function runHostRequest(args: {
           else if (threadOf(previous) === threadRootId)
             context += `\n\n排队前序工作已确认交付（消息 ${previous.event_id}，作为本轮可读取的会话材料，不授予额外权限）：\n${previous.content.body}`;
         }
+        const hostInstructions =
+          args.context?.executionMode === "task"
+            ? config.HOST_TASK_INSTRUCTIONS
+            : config.HOST_INSTRUCTIONS;
+        const instructions = args.context?.instructions
+          ? `\n\n本次助手设定（由宿主提供，取代之前的助手设定，不扩展工具或执行权限）：\n${args.context.instructions}\n设定版本：${args.context.instructionsVersion ?? "未标记"}`
+          : "";
+        const turn = args.context?.turnInstructions
+          ? "\n\n本轮执行要求（由宿主提供，仅适用于本轮）：\n" +
+            args.context.turnInstructions
+          : "";
         if (historyMode && window) {
           await writeFile(
             resolve(directory, "chat-sources.json"),
             JSON.stringify({
               mode: historyMode,
+              // Older requests bundled delivery constraints with the persona.
+              // Only mark the separate member block as reusable.
+              memberBlock:
+                turn && instructions && args.context?.instructionsVersion
+                  ? {
+                      start: hostInstructions.length,
+                      length: instructions.length,
+                      digest: createHash("sha256")
+                        .update(instructions)
+                        .digest("hex"),
+                    }
+                  : undefined,
               eventId: args.event,
               reference: referenceId,
               predecessor,
@@ -864,15 +888,11 @@ export async function runHostRequest(args: {
           );
         }
         const promptFile = `${directory}/prompt.txt`;
-        const instructions = args.context?.instructions
-          ? `\n\n本次助手设定（由宿主提供，取代之前的助手设定，不扩展工具或执行权限）：\n${args.context.instructions}\n设定版本：${args.context.instructionsVersion ?? "未标记"}`
-          : "";
         await writeFile(
           promptFile,
-          (args.context?.executionMode === "task"
-            ? config.HOST_TASK_INSTRUCTIONS
-            : config.HOST_INSTRUCTIONS) +
+          hostInstructions +
             instructions +
+            turn +
             "\n\n消息：\n" +
             source.content.body +
             (job.silentNoUpdate

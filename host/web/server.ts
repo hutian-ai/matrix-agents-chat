@@ -1425,6 +1425,7 @@ async function main() {
               "config",
               "connectionId",
               "instructions",
+              "turnInstructions",
               "instructionsVersion",
               "instructionsLabel",
               "instructionsSource",
@@ -1498,9 +1499,19 @@ async function main() {
           typeof value !== "string" ||
           !value.trim() ||
           value.length >
-            (key === "material" ? 48000 : key === "instructions" ? 22000 : 200)
+            (key === "material"
+              ? 48000
+              : key === "instructions" || key === "turnInstructions"
+                ? 22000
+                : 200)
         )
           reject(400, "执行上下文超出允许范围。");
+      if (
+        (context.instructions?.length ?? 0) +
+          (context.turnInstructions?.length ?? 0) >
+        22000
+      )
+        reject(400, "执行上下文超出允许范围。");
       if (
         context.toolBridgeUrl &&
         !/^http:\/\/127\.0\.0\.1:\d{2,5}\/api\/[a-z-]+$/.test(

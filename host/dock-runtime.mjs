@@ -482,7 +482,9 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
     const plan = prior
       ? null
       : await optionalRecord(resolve(directory, "chat-sources.json"));
-    let extra = "";
+    let prompt = waiting
+      ? undefined
+      : await readFile(values["prompt-file"], "utf8");
     let transfer;
     if (plan && !waiting) {
       const confirmed = await confirmedChatPosition(
@@ -491,9 +493,28 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       );
       const selection = selectChatContext(plan, confirmed);
       if (!selection.resume) sessionRecord = null;
-      extra = selection.text;
+      // A ready checkpoint alone is insufficient. selectChatContext also
+      // verifies the preceding reply on this timeline before allowing resume.
+      const block = plan.memberBlock;
+      const reuseMember = !!(
+        selection.resume &&
+        block &&
+        sessionRecord?.memberDigest === block.digest
+      );
+      if (reuseMember) {
+        const end = block.start + block.length;
+        if (
+          createHash("sha256")
+            .update(prompt.slice(block.start, end))
+            .digest("hex") !== block.digest
+        )
+          throw new Error("member_block_mismatch");
+        prompt = prompt.slice(0, block.start) + prompt.slice(end);
+      }
+      prompt += selection.text;
       transfer = {
         kind: selection.kind,
+        reuseMember,
         gap: selection.gap,
         ids: selection.ids,
         historyBytes: selection.bytes,
@@ -510,7 +531,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
     const input = waiting?.input ?? {
       provider: values.provider,
       runId: values["run-id"],
-      prompt: (await readFile(values["prompt-file"], "utf8")) + extra,
+      prompt,
       ...(values["execution-config"]
         ? { config: JSON.parse(values["execution-config"]) }
         : {}),
@@ -660,6 +681,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
                 job: basename(directory),
                 eventId: plan.eventId,
                 gap: transfer?.gap,
+                memberDigest: plan.memberBlock?.digest,
               }
             : {}),
           key: input.sessionKey,
