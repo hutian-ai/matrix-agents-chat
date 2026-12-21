@@ -11,6 +11,43 @@ import {
   HostRequestError,
 } from "./dock-host.js";
 
+// A lost worker may leave a live snapshot even after the coordinator
+// recovered the result. Only use a pair of timestamps from the same clock.
+// A continuation's last attempt alone cannot time the entire job.
+async function recoveredTiming(
+  directory: string,
+  runId: string,
+  provider?: string,
+) {
+  const status = await readFile(
+    resolve(directory, "status.stdout.json"),
+    "utf8",
+  )
+    .then((text) => JSON.parse(text))
+    .catch(() => null);
+  if (
+    !provider ||
+    status?.runId !== runId ||
+    status.provider !== provider ||
+    status.attemptId ||
+    status.state !== "completed" ||
+    (status.result?.runId !== undefined && status.result.runId !== runId)
+  )
+    return;
+  const { startedAt, finishedAt } = status.timing ?? {};
+  if (
+    Number.isSafeInteger(startedAt) &&
+    Number.isSafeInteger(finishedAt) &&
+    startedAt > 0 &&
+    finishedAt >= startedAt &&
+    Number.isFinite(new Date(finishedAt).getTime())
+  )
+    return {
+      startedAt: new Date(startedAt).toISOString(),
+      finishedAt: new Date(finishedAt).toISOString(),
+    };
+}
+
 export async function readHostActivity(
   agent: MatrixClient,
   roomId: string,
@@ -30,6 +67,14 @@ export async function readHostActivity(
         ? job.state
         : null;
     if (confirmed) {
+      if (confirmed === "completed" && !value.finishedAt && !value.attemptId) {
+        const timing = await recoveredTiming(
+          directory,
+          job.runId,
+          job.provider,
+        );
+        if (timing) Object.assign(value, timing);
+      }
       value.state = confirmed;
       value.steering = false;
       value.interactions = value.interactions.map(
