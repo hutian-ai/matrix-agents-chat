@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import lockfile from "proper-lockfile";
 import writeFileAtomic from "write-file-atomic";
+import { currentAttempt } from "./continuation.js";
 import { readSharedDock } from "./shared-execution.mjs";
 import type { MatrixClient } from "matrix-js-sdk";
 import {
@@ -34,27 +35,33 @@ export async function retrieveHostOutputs(
       throw error;
     });
   try {
+    const attempt = await currentAttempt(directory, runId);
     const outputs = await readSharedDock({
       kind: "outputs",
       config: resolve(directory, "dock-client.json"),
-      receipt: resolve(directory, "dock-receipt.json"),
-      runId,
+      receipt: resolve(attempt.folder, "dock-receipt.json"),
+      runId: attempt.runId,
       nodeId: job.nodeId,
       provider: job.provider,
     });
     const activity = JSON.parse(
       await readFile(resolve(directory, "activity.json"), "utf8"),
     );
-    if (activity.runId !== runId)
+    if (
+      activity.runId !== runId ||
+      (activity.attemptId ?? runId) !== attempt.runId
+    )
       throw new HostRequestError("原过程与成果不一致。");
     await writeFileAtomic(
       resolve(directory, "outputs.json"),
       JSON.stringify(outputs),
       { mode: 0o600 },
     );
-    activity.outputs = outputs.map(
-      ({ contentBase64: _, ...metadata }) => metadata,
-    );
+    activity.outputs = outputs.map(({ reference, name, sha256 }) => ({
+      reference,
+      name,
+      sha256,
+    }));
     activity.outputsState = outputs.length ? "available" : "none";
     activity.revision++;
     await writeFileAtomic(

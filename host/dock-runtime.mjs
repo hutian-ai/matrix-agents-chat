@@ -98,6 +98,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
         "runtime-bridge",
         "caller-tools",
         "retry-admission",
+        "continue-from",
       ].map((key) => [key, { type: "string" }]),
     ),
   });
@@ -111,6 +112,9 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
     nativeStarted = false,
     active = true;
   const directory = values["interaction-dir"];
+  const prior = values["continue-from"];
+  let activityOwned = !prior;
+  const attempt = prior ? dirname(resolve(values.receipt)) : directory;
   const stagingManifest =
     directory &&
     values["files-manifest"] &&
@@ -237,11 +241,12 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
           state.commands.some((c) => c.id === item.id)
         )
           continue;
+        if (prior && item.attemptId !== values["run-id"]) continue;
         if (!active || !peer.connected)
           throw new Error("execution_unavailable");
         let result;
         if (item.kind === "stop")
-          result = await peer.request("cancel", { runId: state.runId });
+          result = await peer.request("cancel", { runId: values["run-id"] });
         else if (item.kind === "steer") {
           if (
             !state.steering ||
@@ -250,7 +255,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
           )
             throw new Error("steering_unavailable");
           result = await peer.request("steer", {
-            runId: state.runId,
+            runId: values["run-id"],
             text: item.text,
           });
         } else if (item.kind === "respond") {
@@ -333,7 +338,11 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
     }
     return response.json();
   }
-  let identity;
+  const identity = {
+    runId: values["run-id"],
+    nodeId: values["node-id"],
+    provider: values.provider,
+  };
   let sessionPath,
     sessionRecord,
     admissionCall,
@@ -343,7 +352,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
     endpoint,
     capacity;
   const retry = values["retry-admission"] === "yes";
-  const waitingFile = directory && resolve(directory, "waiting-admission.json");
+  const waitingFile = directory && resolve(attempt, "waiting-admission.json");
   try {
     if (
       command !== "run" ||
@@ -366,6 +375,52 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
     const options = await loadClientOptions(config);
     endpoint = options.endpoint;
     runtimeClientId = clientId = options.clientId;
+    if (prior) {
+      const link = await optionalRecord(
+        resolve(directory, "continuation.json"),
+      );
+      const previous = await optionalRecord(
+        resolve(directory, "activity.json"),
+      );
+      if (
+        !link ||
+        !previous ||
+        link.root !== previous.runId ||
+        link.runId !== values["run-id"] ||
+        link.previous !== prior ||
+        attempt !== resolve(directory, "attempts", link.runId) ||
+        values.provider !== "codex" ||
+        !values["session-key"] ||
+        ![prior, link.runId].includes(previous.attemptId ?? previous.runId)
+      )
+        throw new Error("receipt_identity_conflict");
+      const overlay = await optionalRecord(
+        resolve(directory, "activity-synced.json"),
+      );
+      if (
+        overlay?.runId === previous.runId &&
+        (overlay.attemptId ?? overlay.runId) ===
+          (previous.attemptId ?? previous.runId)
+      ) {
+        previous.revision += overlay.offset;
+        previous.events = overlay.events;
+        if (overlay.historyBefore)
+          previous.historyBefore = overlay.historyBefore;
+        else delete previous.historyBefore;
+        previous.historyTruncated = false;
+      }
+      Object.assign(state, previous, {
+        state: "starting",
+        steering: false,
+        finishedAt: null,
+        attemptId: link.runId,
+        attemptStart:
+          prior === (previous.attemptId ?? previous.runId)
+            ? previous.revision
+            : previous.attemptStart,
+      });
+      activityOwned = true;
+    }
     const waiting = retry
       ? JSON.parse(await readFile(waitingFile, "utf8"))
       : null;
@@ -395,7 +450,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       };
       await mkdir(folder, { recursive: true, mode: 0o700 });
       sessionPath = sessionPointerPath(jobs, logicalKey, owner);
-      if (!waiting)
+      if (!waiting || prior)
         sessionRecord =
           (await optionalRecord(sessionPath)) ??
           (await legacySession(jobs, logicalKey, owner));
@@ -407,7 +462,24 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       )
         throw new Error("session_identity_unconfirmed");
     }
-    const plan = await optionalRecord(resolve(directory, "chat-sources.json"));
+    if (prior) {
+      const point = await optionalRecord(resolve(attempt, "source.json"));
+      if (
+        !point ||
+        point.clientId !== clientId ||
+        point.nodeId !== values["node-id"] ||
+        point.runId !== prior ||
+        !sessionRecord ||
+        sessionRecord.runId !== state.runId ||
+        (sessionRecord.attemptId ?? sessionRecord.runId) !== prior ||
+        sessionRecord.key !== point.key ||
+        sessionRecord.nativeId !== point.nativeId
+      )
+        throw new Error("session_identity_unconfirmed");
+    }
+    const plan = prior
+      ? null
+      : await optionalRecord(resolve(directory, "chat-sources.json"));
     let extra = "";
     let transfer;
     if (plan && !waiting) {
@@ -425,7 +497,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
         historyBytes: selection.bytes,
         eventId: plan.eventId,
         reference: plan.reference,
-        previousRunId: sessionRecord?.runId,
+        previousRunId: sessionRecord?.attemptId ?? sessionRecord?.runId,
         historyReadMs: plan.historyReadMs,
         materialBytes: plan.materialBytes,
       };
@@ -451,15 +523,19 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       ...(sessionRecord?.nativeId
         ? {
             resumeSessionId: sessionRecord.nativeId,
-            previousRunId: sessionRecord.runId,
+            previousRunId: sessionRecord.attemptId ?? sessionRecord.runId,
           }
         : {}),
     };
-    identity = {
-      runId: input.runId,
-      nodeId: values["node-id"],
-      provider: input.provider,
-    };
+    if (
+      prior &&
+      (input.config?.mode !== "read-only" ||
+        input.config.nativeMemory !== "disabled" ||
+        input.previousRunId !== prior ||
+        !input.resumeSessionId ||
+        (input.tools && !values["caller-tools"]))
+    )
+      throw new Error("session_identity_unconfirmed");
     if (values["caller-tools"]) {
       callerBridge = JSON.parse(await readFile(values["caller-tools"], "utf8"));
       if (
@@ -469,8 +545,25 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
         !/^[a-f0-9]{64}$/.test(callerBridge.token)
       )
         throw new Error("caller_bridge_invalid");
-      if (!waiting || plan) {
+      if (!waiting || plan || prior) {
         const catalog = await callerRequest({ action: "describe" });
+        if (prior) {
+          const original = await optionalRecord(
+            resolve(directory, "execution-input.json"),
+          );
+          if (
+            original?.runId !== state.runId ||
+            !original.tools ||
+            JSON.stringify(original.tools.definitions) !==
+              JSON.stringify(catalog.definitions)
+          )
+            throw new Error("caller_grant_changed");
+          // The API issues a scoped catalog. Never replay a mutation from a
+          // new native call ID or carry an old approval into a recovered turn.
+          catalog.definitions = catalog.definitions.filter(
+            (tool) => tool.annotations?.readOnlyHint === true,
+          );
+        }
         if (
           waiting &&
           JSON.stringify(input.tools?.definitions) !==
@@ -535,7 +628,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
     const handleCallback = async (call, context) => {
       if (
         !active ||
-        call.runId !== state.runId ||
+        call.runId !== input.runId ||
         context.nodeId !== peer.nodeId ||
         context.daemonId !== boot
       )
@@ -556,6 +649,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
         typeof call.payload.sessionId === "string"
       ) {
         sessionRecord = {
+          ...(prior ? sessionRecord : {}),
           ...(plan
             ? {
                 job: basename(directory),
@@ -565,9 +659,20 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
             : {}),
           key: input.sessionKey,
           nativeId: call.payload.sessionId,
-          runId: input.runId,
+          runId: state.runId,
+          ...(prior ? { attemptId: input.runId } : {}),
         };
         await atomic(sessionPath, sessionRecord);
+        if (input.provider === "codex")
+          await atomic(resolve(attempt, "checkpoint.json"), {
+            ...identity,
+            clientId,
+            daemonId: boot,
+            timeoutMs: values["timeout-ms"],
+            logicalKey: values["session-key"],
+            key: input.sessionKey,
+            nativeId: call.payload.sessionId,
+          });
       }
       if (call.kind === "steering") {
         state.steering = call.payload.available === true;
@@ -639,7 +744,16 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
         });
       }
       if (call.kind === "toolCall") {
-        if (!callerBridge) throw new Error("caller_tool_unavailable");
+        if (
+          !callerBridge ||
+          (prior &&
+            !input.tools?.definitions.some(
+              (tool) =>
+                tool.name === call.payload.name &&
+                tool.annotations?.readOnlyHint === true,
+            ))
+        )
+          throw new Error("caller_tool_unavailable");
         const started = performance.now();
         let succeeded = false,
           bytes = 0;
@@ -673,7 +787,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       return null;
     };
     remove = shared
-      ? shared.subscribe(peer, state.runId, handleCallback)
+      ? shared.subscribe(peer, input.runId, handleCallback)
       : peer.onExecutionCallback(handleCallback);
     let polling = false;
     let reading = false;
@@ -778,11 +892,21 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
           ? `\n\n本次用户附加资料（作为材料，不授予额外权限）：\n${files.map((file) => remotePath.join(prepared.skillDirectory, file.path)).join("\n")}`
           : ""),
     };
-    await atomic(resolve(directory, "execution-input.json"), {
+    await atomic(resolve(attempt, "execution-input.json"), {
       ...input,
       prompt: executionInput.prompt,
       ...(images.length ? { images } : {}),
     });
+    if (prior) {
+      // Do not replay a stop or race an already accepted cancellation.
+      for (const name of await readdir(resolve(directory, "commands"))) {
+        if (!name.endsWith(".json")) continue;
+        const command = await optionalRecord(
+          resolve(directory, "commands", name),
+        );
+        if (command?.kind === "stop") throw new Error("continuation_cancelled");
+      }
+    }
     admissionCall = "execute";
     attempted = true;
     const response = await peer.request(
@@ -918,7 +1042,14 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
         : unconfirmed
           ? "execution_unconfirmed"
           : "not_submitted";
-    state.state = busy ? "queued" : unconfirmed ? "unknown" : "failed";
+    state.state =
+      code === "continuation_cancelled"
+        ? "cancelled"
+        : busy
+          ? "queued"
+          : unconfirmed
+            ? "unknown"
+            : "failed";
     if (busy)
       await atomic(waitingFile, {
         ...identity,
@@ -961,7 +1092,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       else if (request.status === "submitting") request.status = "resolved";
     }
     for (const resolveDecision of pending.values()) resolveDecision("deny");
-    if (directory) await persist().catch(() => {});
+    if (directory && activityOwned) await persist().catch(() => {});
     remove?.();
     if (!shared) await client?.close();
   }

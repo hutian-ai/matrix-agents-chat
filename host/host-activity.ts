@@ -142,9 +142,13 @@ export async function sendHostControl(
       throw new HostRequestError("原运行当前不支持补充。");
     if (beforeAccept) await beforeAccept();
     // The SDK reader can only see a complete command, including after a crash.
-    await writeFileAtomic(path, JSON.stringify({ ...input, fingerprint }), {
-      mode: 0o600,
-    });
+    await writeFileAtomic(
+      path,
+      JSON.stringify({ ...input, fingerprint, attemptId: activity.attemptId }),
+      {
+        mode: 0o600,
+      },
+    );
     return { accepted: true, id: input.id, reused: false };
   } finally {
     await release();

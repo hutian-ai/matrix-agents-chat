@@ -12,7 +12,8 @@ import { loadDotenv } from "c12";
 import { defineCommand, runMain } from "citty";
 import { cleanEnv, str } from "envalid";
 import { EventType, MsgType, type MatrixClient } from "matrix-js-sdk";
-import { readSharedDock, runSharedExecution } from "./shared-execution.mjs";
+import { currentAttempt, observeJob } from "./continuation.js";
+import { runSharedExecution } from "./shared-execution.mjs";
 import lockfile from "proper-lockfile";
 import { x } from "tinyexec";
 import writeFileAtomic from "write-file-atomic";
@@ -120,6 +121,10 @@ function executionReason(response: {
   error?: unknown;
 }) {
   const error = response.result?.error ?? response.error;
+  if (error === "continuation_withheld")
+    return "续做时无法确认中断前的操作结果，已停止。请在原会话查看执行过程，核对后再继续。";
+  if (error === "checkpoint_unconfirmed")
+    return "执行设备中断前有操作或审批结果无法确认。已保留原过程，为避免重复操作，未自动续做。";
   if (error === "caller_grant_expired")
     return "这条请求的工具授权已过期。请在原会话确认所需工具和资料后重新发起。";
   if (error === "caller_grant_blocked")
@@ -889,14 +894,14 @@ export async function runHostRequest(args: {
       if (!sharedStatus && !directBridge && !releaseConnection)
         releaseConnection = await lockfile.lock(`${root}/.local/agent-host`);
       const execution = sharedStatus
-        ? await readSharedDock({
-            kind: "status",
-            config: resolve(directory, sharedStatus),
-            receipt,
-            runId: job.runId,
-            nodeId: job.nodeId,
-            provider: job.provider,
-          }).then(
+        ? await observeJob(
+            directory,
+            job,
+            !!args.resumeOnly &&
+              !args.status &&
+              !job.replyEventId &&
+              !job.deliveryError,
+          ).then(
             (snapshot) => ({
               stdout: JSON.stringify(snapshot),
               stderr: "",
@@ -925,13 +930,18 @@ export async function runHostRequest(args: {
       } catch {
         response = null;
       }
-      // Only publish a confirmed observation for the same native run.
+      // Keep the logical job ID stable and check the native result against its own receipt.
       const validResponse =
         response?.runId === job.runId &&
         executionStates.has(response.state) &&
+        (response.attemptId === undefined ||
+          (sharedStatus &&
+            job.provider === "codex" &&
+            response.attemptId ===
+              (await currentAttempt(directory, job.runId)).runId)) &&
         (job.provider === undefined || response.provider === job.provider) &&
         (response.result?.runId === undefined ||
-          response.result.runId === job.runId);
+          response.result.runId === (response.attemptId ?? job.runId));
       if (validResponse) {
         await writeFileAtomic(
           `${directory}/${action}.stdout.json`,
