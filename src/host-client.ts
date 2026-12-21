@@ -3,7 +3,12 @@ export const HOST_PROTOCOL_VERSION = "1";
 export class HostClientError extends Error {
   readonly status: number;
   readonly kind: "transport" | "protocol" | "http";
-  constructor(kind: HostClientError["kind"], status: number) {
+  constructor(
+    kind: HostClientError["kind"],
+    status: number,
+    readonly membershipPending = false,
+    readonly retryAfterSeconds?: number,
+  ) {
     super(`Local host ${kind} failure`);
     this.kind = kind;
     this.status = status;
@@ -62,7 +67,20 @@ export class LocalHostClient {
       if (signal?.aborted) throw error;
       throw new HostClientError("transport", 503);
     }
-    if (!response.ok) throw new HostClientError("http", response.status);
+    if (!response.ok) {
+      const pending =
+        response.status === 429 &&
+        response.headers.get("x-matrix-membership-pending") === "1";
+      const seconds = Number(response.headers.get("retry-after"));
+      throw new HostClientError(
+        "http",
+        response.status,
+        pending,
+        response.status === 429 && Number.isSafeInteger(seconds) && seconds > 0
+          ? seconds
+          : undefined,
+      );
+    }
     if (
       response.headers.get("x-matrix-agents-host-protocol") !==
       HOST_PROTOCOL_VERSION

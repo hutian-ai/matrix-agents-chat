@@ -635,6 +635,45 @@ async function main() {
     return previews;
   });
 
+  function roomRateLimit(error: unknown, pending: boolean) {
+    if (!(error instanceof MatrixError) || !error.isRateLimitError())
+      throw error;
+    const headers = new Headers();
+    if (pending) headers.set("X-Matrix-Membership-Pending", "1");
+    try {
+      const ms = error.getRetryAfterMs();
+      if (ms !== null && Number.isFinite(ms))
+        headers.set("Retry-After", String(Math.max(1, Math.ceil(ms / 1000))));
+    } catch {
+      // A malformed upstream delay must not turn a known 429 into a 500.
+    }
+    return Response.json(
+      {
+        error: pending
+          ? "房间已存在，成员邀请受限，请稍后重试。"
+          : "建房请求过于频繁，请稍后重试。",
+      },
+      { status: 429, headers },
+    );
+  }
+
+  // Only a confirmed room may report a pending invitation. The client retries
+  // against the same alias; members already joined need no further join.
+  async function addMembers(roomId: string, invited: AgentProfile[]) {
+    try {
+      for (const agent of invited) {
+        const state = await inviteMember(
+          human,
+          roomId,
+          agent.client.getSafeUserId(),
+        );
+        if (state !== "join") await joinRoom(agent.client, roomId);
+      }
+    } catch (error) {
+      return roomRateLimit(error, true);
+    }
+  }
+
   app.post("/api/rooms", async (event) => {
     const body = await readBody<{
       name?: unknown;
@@ -706,12 +745,11 @@ async function main() {
       ...(body.kind === undefined
         ? {}
         : { kind: body.kind as "direct" | "group" | "channel" }),
-    });
+    }).catch((error: unknown) => roomRateLimit(error, false));
+    if (result instanceof Response) return result;
     await assertPlaintextRoom(human, result.roomId);
-    for (const agent of invited) {
-      await inviteMember(human, result.roomId, agent.client.getSafeUserId());
-      await joinRoom(agent.client, result.roomId);
-    }
+    const pending = await addMembers(result.roomId, invited);
+    if (pending) return pending;
     return {
       room: {
         id: result.roomId,
@@ -725,8 +763,8 @@ async function main() {
     const body = await readBody<{ roomId?: unknown; agentId?: unknown }>(event);
     const roomId = await requireRoom(body?.roomId);
     const agent = configuredAgent(body?.agentId);
-    await inviteMember(human, roomId, agent.client.getSafeUserId());
-    await joinRoom(agent.client, roomId);
+    const pending = await addMembers(roomId, [agent]);
+    if (pending) return pending;
     return { joined: true, agentId: agent.id };
   });
 

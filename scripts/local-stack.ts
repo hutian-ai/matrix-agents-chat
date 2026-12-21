@@ -234,6 +234,11 @@ from pathlib import Path
 path=Path('/data/homeserver.yaml')
 config=yaml.safe_load(path.read_text())
 settings=json.loads(Path('/data/bootstrap.json').read_text())
+# A local room may contain 20 invitees plus its owner. Repeated side chats
+# invite the same managed identities. Keep a finite burst and refill.
+rate={'per_second':1,'burst_count':24}
+config.update(rc_room_creation=rate,rc_invites={'per_user':rate,'per_room':rate,'per_issuer':rate},
+ rc_joins={'local':rate},rc_joins_per_room=rate)
 config.update(database={'name':'psycopg2','args':dict(settings['database'],cp_min=1,cp_max=5,sslmode='disable')},
  report_stats=False,enable_registration=False,federation_domain_whitelist=[],
  public_baseurl='http://127.0.0.1:'+str(settings['port'])+'/',

@@ -4,6 +4,12 @@ matrix-team-chat 是嵌入产品的通信 SDK，当前附带本地 CLI 和一个
 
 已有本机配置可运行 `pnpm web`，直接在[网页演示](web-demo.md)中发送消息、选择原文并查看助手回复。它复用下述 SDK 和宿主，凭据由本机服务端持有。
 
+## 本机建房和成员邀请
+
+本机初始化脚本和 [Synapse 示例配置](../synapse/homeserver.example.yaml) 为建房、邀请和本地入群分别配置了 24 次突发额度，每秒恢复 1 次。一次邀请 20 位成员或同一成员连续加入侧聊时仍有余量。已有部署需将示例中的 `rc_room_creation`、`rc_invites`、`rc_joins.local` 和 `rc_joins_per_room` 合并到原配置，再重启 Synapse。保留原数据库、身份、签名密钥和其他频率设置。
+
+宿主建房或邀请遇到 429 时，客户端可读取 `HostClientError.retryAfterSeconds`。若 `membershipPending` 为真，房间已经确认存在，成员尚未全部加入。等待后沿用首次提交的 `transactionId` 和原参数重试，宿主会找到原房间并跳过已加入的成员。单独邀请时重试原邀请即可。
+
 ## 职责与数据归属
 
 ```mermaid
