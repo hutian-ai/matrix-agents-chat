@@ -1,7 +1,8 @@
 import { mkdir, readFile, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
+import { loadDotenv } from "c12";
 import { type MatrixClient } from "matrix-js-sdk";
-import { loadSessionFile } from "../src/local.js";
+import { loadLocalClient, loadSessionFile } from "../src/local.js";
 import { createMatrixClient } from "../src/matrix-client.js";
 import { provisionIdentity } from "../src/identity.js";
 import lockfile from "proper-lockfile";
@@ -51,8 +52,7 @@ export async function loadAgentProfiles(): Promise<AgentProfile[]> {
       },
     ];
   }
-  if (!Array.isArray(raw) || !raw.length)
-    throw new Error("AGENT_CONFIG_INVALID");
+  if (!Array.isArray(raw)) throw new Error("AGENT_CONFIG_INVALID");
   const profiles: AgentProfile[] = [];
   for (const item of raw) {
     if (
@@ -167,9 +167,22 @@ export async function ensureManagedAgent(input: {
       return { ...existing, name: input.name, description: input.description };
     }
     if (profiles.length >= 50) throw new Error("AGENT_LIMIT_REACHED");
-    const hostConfigFile = profiles.find(
+    let hostConfigFile = profiles.find(
       (profile) => profile.hostConfigFile,
     )?.hostConfigFile;
+    // An explicit empty list has no peer to supply the host and homeserver.
+    const reference = profiles[0]?.client ?? (await loadLocalClient());
+    if (profiles.length === 0) {
+      hostConfigFile = privateFile(".local/agent-host.env");
+      const settings = await loadDotenv({
+        cwd: root,
+        fileName: hostConfigFile,
+        env: {},
+        interpolate: false,
+      });
+      if (settings.HOST_ALLOWED_SENDER !== reference.getSafeUserId())
+        throw new Error("AGENT_HOST_NOT_CONFIGURED");
+    }
     if (!hostConfigFile) throw new Error("AGENT_HOST_NOT_CONFIGURED");
     const sessionFile = resolve(local, `matrix-${input.id}-session.json`);
     let client: MatrixClient;
@@ -200,7 +213,7 @@ export async function ensureManagedAgent(input: {
       )
         throw new Error("AGENT_SERVICE_NOT_CONFIGURED");
       const service = createMatrixClient(credential);
-      if (service.getHomeserverUrl() !== profiles[0]!.client.getHomeserverUrl())
+      if (service.getHomeserverUrl() !== reference.getHomeserverUrl())
         throw new Error("AGENT_SERVICE_MISMATCH");
       const session = await provisionIdentity(service, {
         localpart: `_mtc_${input.id.replaceAll("-", "_")}`,
@@ -212,6 +225,7 @@ export async function ensureManagedAgent(input: {
       client = await loadSessionFile(sessionFile);
     }
     if (
+      client.getHomeserverUrl() !== reference.getHomeserverUrl() ||
       !client
         .getSafeUserId()
         .startsWith(`@_mtc_${input.id.replaceAll("-", "_")}:`)

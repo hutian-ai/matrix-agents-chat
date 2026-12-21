@@ -88,6 +88,8 @@ App 是设备管理入口；真实任务仍从聊天室宿主通过 Dock SDK 发
 
 ## 在新环境配置 Dock 宿主
 
+要从零位助手开始，在首次启动前将 `.local/agents.json` 写为 `[]`。保留已登录的本机用户、默认房间和 Application Service 配置。创建第一位受管助手时，宿主从 `.local/agent-host.env` 读取允许的发送者，核对当前用户和服务地址。缺少 `agents.json` 时仍沿用原有的示例助手配置。
+
 1. 按 [Harness Dock SDK 文档](https://hutian-ai.github.io/harness-dock/sdk/)准备 SDK CLI、在线设备和该应用专用的连接凭据；凭据应只有本机用户可读。
 2. 复制 `examples/dock-host.env.example` 到 `.local/agent-host.env`。配置 SDK CLI 命令、连接文件和允许的完整 Matrix 发送者 ID；也可通过参数数组配置 `node /path/to/client/cli.js`，不通过 shell 拼接消息。
 3. 使用安装器生成的助手会话，或准备你自己的 Matrix 会话。在 `.local/agents.json` 对应助手条目中增加 `"hostConfigFile": ".local/agent-host.env"`，填写 `.local/matrix-session.json` 中的 userId 为允许发送者；重新启动网页。私有令牌留在宿主，不放进模型提示词。
