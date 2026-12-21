@@ -44,7 +44,8 @@ interface Queued extends Operation {
   state: "queued" | "paused" | "dispatching" | "dispatched" | "cancelled";
   createdAt: number;
   predecessor?: Operation | undefined;
-  waitReason?: "device_busy" | "session_busy";
+  waitReason?: NonNullable<HostResult["waitReason"]>;
+  pauseAt?: number;
   retryAfter?: number;
   waitAttempts?: number;
   capacity?: HostResult["capacity"];
@@ -136,8 +137,12 @@ export async function changeQueuedRequest(
     )
       throw new HostRequestError("排队项已改变，请刷新。");
     item.state = action === "cancel" ? "cancelled" : "queued";
-    if (action === "start") delete item.predecessor;
-    else delete item.context;
+    if (action === "start") {
+      if (!item.waitReason) delete item.predecessor;
+      delete item.pauseAt;
+      delete item.waitAttempts;
+      delete item.retryAfter;
+    } else delete item.context;
     await saveItem(item);
     if (action === "cancel" && item.waitReason) {
       const agent = (await loadAgentProfiles()).find(
@@ -168,10 +173,23 @@ export async function pumpHostQueue() {
   try {
     const entries = await queueEntries();
     for (const item of entries) {
+      // Check the persisted deadline before dispatch, including after sleep
+      // or a host restart. Never pause a worker which has claimed its turn.
+      if (
+        item.state === "queued" &&
+        item.pauseAt !== undefined &&
+        Date.now() >= item.pauseAt
+      ) {
+        item.state = "paused";
+        delete item.retryAfter;
+        await saveItem(item);
+        continue;
+      }
       if (
         !(
           ["queued", "dispatching"].includes(item.state) ||
           (item.state === "paused" &&
+            !item.waitReason &&
             entries.some(
               (q) => q.id === item.predecessor?.id && q.state === "cancelled",
             ))
@@ -627,13 +645,23 @@ export const main = defineCommand({
             claimed.waitReason = outcome.result.waitReason;
             claimed.capacity = outcome.result.capacity;
             claimed.waitAttempts = (claimed.waitAttempts ?? 0) + 1;
+            const now = Date.now();
+            // Limit retries for a stuck writer or lost device, not time spent
+            // behind earlier messages or waiting for a free device slot.
+            if (claimed.waitReason === "device_busy") delete claimed.pauseAt;
+            else claimed.pauseAt ??= now + 10 * 60_000;
             claimed.retryAfter =
-              Date.now() + Math.min(claimed.waitAttempts * 3000, 15000);
+              now +
+              Math.min(
+                claimed.waitAttempts * 3000,
+                claimed.pauseAt === undefined ? 15000 : 60000,
+              );
           } else {
             claimed.state = "dispatched";
             delete claimed.waitReason;
             delete claimed.capacity;
             delete claimed.waitAttempts;
+            delete claimed.pauseAt;
             delete claimed.context;
             delete claimed.retryAfter;
           }

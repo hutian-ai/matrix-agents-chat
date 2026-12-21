@@ -433,7 +433,9 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
         waiting.nodeId !== values["node-id"] ||
         waiting.input?.runId !== waiting.runId ||
         waiting.input?.provider !== values.provider ||
-        !["device_busy", "session_busy"].includes(waiting.reason))
+        !["device_busy", "session_busy", "device_offline"].includes(
+          waiting.reason,
+        ))
     )
       throw new Error("admission_identity_mismatch");
     if (values["session-key"]) {
@@ -601,6 +603,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
         throw new Error("receipt_identity_conflict");
       // Consume positive non-admission evidence before submitting anything. A crash afterwards can only reconcile.
       await rm(waitingFile);
+      materials = waiting.materials;
     } else {
       const receipt = await open(resolve(values.receipt), "wx", 0o600);
       try {
@@ -620,11 +623,13 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       }
     }
     await persist();
+    if (retry) admissionCall = "connect";
     client = shared ? shared.connect(options) : new ServerClient(options);
     await client.ready;
     const peer = client.node(identity.nodeId),
       boot = peer?.daemonId;
     if (!peer?.connected || !boot) throw new Error("runtime_unavailable");
+    admissionCall = undefined;
     const handleCallback = async (call, context) => {
       if (
         !active ||
@@ -809,11 +814,9 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
           });
       }
     }, 200);
-    materials = waiting
-      ? waiting.materials
-      : values["files-manifest"]
-        ? JSON.parse(await readFile(values["files-manifest"], "utf8"))
-        : [];
+    materials ??= values["files-manifest"]
+      ? JSON.parse(await readFile(values["files-manifest"], "utf8"))
+      : [];
     if (!waiting && stagingManifest) await rm(stagingManifest);
     admissionCall = "inventory";
     const inventory = await peer.request("inventory", {}, 120000);
@@ -998,14 +1001,31 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       result: response.result,
     };
   } catch (error) {
-    const code =
-      admissionCall && error?.message === "busy"
+    // An already queued request can survive a device restart before execute.
+    // Once execute was attempted a disconnect is never proof of non-admission.
+    const offline =
+      retry &&
+      !attempted &&
+      !nativeStarted &&
+      ["connect", "inventory", "prepare"].includes(admissionCall) &&
+      [
+        "runtime_unavailable",
+        "device_offline",
+        "server_connection_timeout",
+        "server_disconnected",
+        "device_disconnected",
+      ].includes(error?.message);
+    const code = offline
+      ? "device_offline"
+      : admissionCall && error?.message === "busy"
         ? "device_busy"
         : error?.message;
     const busy =
-      !nativeStarted &&
-      admissionCall &&
-      ["session_busy", "device_busy"].includes(code);
+      offline ||
+      (!nativeStarted &&
+        admissionCall &&
+        admissionCall !== "connect" &&
+        ["session_busy", "device_busy"].includes(code));
     const refused =
       !nativeStarted &&
       admissionCall &&

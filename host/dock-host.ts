@@ -70,7 +70,7 @@ export interface HostResult {
   resumed?: boolean;
   observedOnly?: boolean;
   replySent?: boolean;
-  waitReason?: "device_busy" | "session_busy";
+  waitReason?: "device_busy" | "session_busy" | "device_offline";
   capacity?: { used: number; maximum: number };
 }
 
@@ -1005,7 +1005,9 @@ export async function runHostRequest(args: {
         directBridge &&
         response.state === "queued" &&
         response.submission === "not_submitted" &&
-        ["device_busy", "session_busy"].includes(response.error)
+        ["device_busy", "session_busy", "device_offline"].includes(
+          response.error,
+        )
       ) {
         return {
           state: "queued",

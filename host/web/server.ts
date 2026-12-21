@@ -1096,6 +1096,7 @@ async function main() {
           checking: checking.has(q.id),
           capacity: q.capacity,
           createdAt: q.createdAt,
+          pauseAt: q.pauseAt,
           waitReason: q.waitReason,
         })),
       active: displayedActive ? activeView(displayedActive) : null,
@@ -1944,6 +1945,7 @@ async function main() {
       error: outcome?.error ?? null,
       pendingPermissions,
       queueState: finished ? null : checking ? "queued" : (item?.state ?? null),
+      waitReason: queued ? item?.waitReason : undefined,
       queued,
     };
   });
