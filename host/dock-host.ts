@@ -122,6 +122,21 @@ function executionReason(response: {
   error?: unknown;
 }) {
   const error = response.result?.error ?? response.error;
+  // Older Dock versions return the native writer conflict as a terminal
+  // failure. Explain the receipt without exposing its text or changing admission.
+  if (response.state === "failed") {
+    if (
+      typeof error === "string" &&
+      /This Codex session is in use by another Codex client|thread [a-f0-9-]+ already has an active writer/i.test(
+        error,
+      )
+    )
+      return "另一个 Codex 客户端正在占用这段会话。请在执行设备上关闭占用该会话的窗口，或等它释放后重新发送。";
+    if (error === "session_busy" || error === "native_session_busy")
+      return "原会话正被占用，请等会话空闲后重新发送。";
+    if (error === "device_busy")
+      return "执行设备的并发名额已用完，请等设备空闲后重新发送。";
+  }
   if (error === "continuation_withheld")
     return "续做时无法确认中断前的操作结果，已停止。请在原会话查看执行过程，核对后再继续。";
   if (error === "checkpoint_unconfirmed")
