@@ -69,13 +69,13 @@ matrix-team-chat 跑通了一个可独立使用的通信切片：创建房间、
 - SDK 默认同步循环会先推进内部 token 再处理事件，因此本模块显式返回批次，由宿主处理成功后提交游标，不启动完整事件缓存或第二套消息引擎。
 - 首次同步是最近消息快照；后续才是增量补收。正常重启不重播已提交批次，但处理与提交之间崩溃可重投，不承诺业务执行恰好一次。
 
-协议依据：[同步与增量](https://spec.matrix.org/latest/client-server-api/#get_matrixclientv3sync)、[补齐时间线缺口](https://spec.matrix.org/latest/client-server-api/#get_matrixclientv3roomsroomidmessages)。SDK 的 HTTP 层虽为 public，源码标注 intended private，固定在 `matrix-js-sdk@45.0.0` 并集中用于同步模块，升级时需复核。
+协议依据：[同步与增量](https://spec.matrix.org/latest/client-server-api/#get_matrixclientv3sync)、[补齐时间线缺口](https://spec.matrix.org/latest/client-server-api/#get_matrixclientv3roomsroomidmessages)。SDK 的 HTTP 层虽为 public，源码标注 intended private，当前固定在 `matrix-js-sdk@45.4.0`，升级时需复核同步与历史读取。
 
-### SDK 退出延迟补丁
+### SDK 退出延迟修复
 
-源码定位到 SDK 的 `timeoutSignal` 使用未释放的普通计时器，使成功完成的 Node CLI 仍等待超时。`patches/` 的小补丁优先使用原生 `AbortSignal.timeout`，不具备该 API 的环境保留原行为；pnpm 按固定版本应用，无需维护 SDK fork。
-本机相同身份查询的进程耗时由 10300 ms 降至 302 ms；实际 HTTP 请求两次均为 22 ms。这是一组本地对照，不代表通用网络性能。
-补丁同时覆盖 SDK 源码和当前运行的编译文件，可作为上游贡献候选，尚未公开提交。
+45.0.0 的 HTTP 超时计时器曾让已完成请求的 Node CLI 等到超时才退出。本地补丁曾优先使用原生 `AbortSignal.timeout`。当时同一身份查询的进程耗时由 10300 ms 降至 302 ms，两次 HTTP 请求均为 22 ms。
+
+2026-12-21 升级至 45.4.0，移除本地补丁。上游自 [45.3.0](https://github.com/matrix-org/matrix-js-sdk/releases/tag/v45.3.0) 起包含 [#5697](https://github.com/matrix-org/matrix-js-sdk/pull/5697)，通过 `unref()` 让 Node 在空闲时退出。本机 `pnpm --silent chat sync --once` 首次及增量同步均在一秒内正常退出。构建后的 SDK 在已有房间读到 4 条消息，沿返回游标再次同步得到空批次。
 
 ### 实连结果与复现
 

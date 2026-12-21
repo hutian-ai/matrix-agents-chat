@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Upgraded matrix-js-sdk to 45.4.0 and removed the local HTTP timeout patch. The SDK now includes [#5697](https://github.com/matrix-org/matrix-js-sdk/pull/5697). Verified initial and incremental sync against a local Synapse server and confirmed prompt CLI exit.
+
 ## 0.1.0
 
 - Matrix-based rooms, invitation / join, plaintext text messages, native replies, history pagination and synchronization with cursor recovery.

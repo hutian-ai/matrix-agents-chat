@@ -4,7 +4,7 @@ Project-owned source is MIT licensed. Third-party components retain their own li
 
 | Direct component | Version | Declared license | Role |
 | --- | --- | --- | --- |
-| matrix-js-sdk | 45.0.0 | Apache-2.0 | SDK runtime |
+| matrix-js-sdk | 45.4.0 | Apache-2.0 | SDK runtime |
 | c12 | 3.3.4 | MIT | Private local configuration |
 | citty | 0.2.2 | MIT | CLI |
 | h3 | 2.0.8 | MIT | Local HTTP routes |
@@ -22,7 +22,7 @@ Project-owned source is MIT licensed. Third-party components retain their own li
 | @types/proper-lockfile | 4.1.4 | MIT | Type declarations |
 | @types/write-file-atomic | 4.0.3 | MIT | Type declarations |
 
-`patches/matrix-js-sdk@45.0.0.patch` modifies an upstream Apache-2.0 component's timeout handling; the upstream license continues to apply. The core package imports the SDK as a dependency rather than bundling or relicensing it.
+The core package imports the SDK as a dependency rather than bundling or relicensing it.
 
 The deployment uses separately distributed [Synapse](https://github.com/element-hq/synapse) (`matrixdotorg/synapse:v1.164.2`, AGPL-3.0) and [PostgreSQL](https://www.postgresql.org/about/licence/) (`postgres:18.6-alpine`, PostgreSQL License). These services and their images retain their own notices. They are not included in the SDK tarball.
 
