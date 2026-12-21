@@ -1,3 +1,4 @@
+import { chatSessionKey } from "./chat-session.js";
 import { loadClientOptions } from "@harness-dock/client";
 import {
   confirmedChatPosition,
@@ -615,7 +616,11 @@ export async function runHostRequest(args: {
         throw new HostRequestError(
           "此执行入口暂不支持附件，请从聊天的交互执行入口提交。",
         );
-      let sessionKey: string | undefined;
+      const historyMode =
+        !returning && job.interactive && args.context?.toolBridgeToken
+          ? args.context.chatHistoryMode
+          : undefined;
+      let checkpoint = null;
       if (!returning && job.interactive) {
         if (args.context?.toolBridgeUrl && args.context?.toolBridgeToken) {
           const bridge = resolve(directory, "caller-tools.json");
@@ -629,25 +634,55 @@ export async function runHostRequest(args: {
           );
           commandArgs.push("--caller-tools", bridge);
         }
-        sessionKey = createHash("sha256")
-          .update(
-            JSON.stringify([
-              agent.getSafeUserId(),
-              roomId,
-              ...(threadRootId ? [threadRootId] : []),
-              job.nodeId,
-              job.provider,
-              args.context?.instructionsVersion ?? "",
-              args.context?.sessionScopeVersion
-                ? { sessionScopeVersion: args.context.sessionScopeVersion }
-                : (args.context?.material ?? ""),
-              (args.context?.sessionScopeVersion
-                ? job.model
-                : args.context?.model) ?? "",
-              job.config ?? {},
-            ]),
-          )
-          .digest("hex");
+        let sessionKey: string;
+        const jobs = resolve(directory, "..");
+        if (historyMode && args.context?.sessionScopeVersion) {
+          const { endpoint, clientId } = await loadClientOptions(
+            resolve(directory, "dock-client.json"),
+          );
+          const owner = {
+            endpoint,
+            clientId,
+            nodeId: job.nodeId,
+            provider: job.provider,
+          };
+          sessionKey = await chatSessionKey(jobs, owner, {
+            agentId: agent.getSafeUserId(),
+            roomId,
+            threadRootId,
+            sessionScopeVersion: args.context.sessionScopeVersion,
+            config: job.config,
+            jobScope: (eventId) => jobLocation(agent, roomId, eventId).scope,
+          });
+          const pointerFile = sessionPointerPath(jobs, sessionKey, owner);
+          try {
+            const pointer = JSON.parse(await readFile(pointerFile, "utf8"));
+            if (pointer.key?.startsWith(sessionKey + ":"))
+              checkpoint = await confirmedChatPosition(jobs, pointer);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          }
+        } else {
+          sessionKey = createHash("sha256")
+            .update(
+              JSON.stringify([
+                agent.getSafeUserId(),
+                roomId,
+                ...(threadRootId ? [threadRootId] : []),
+                job.nodeId,
+                job.provider,
+                args.context?.instructionsVersion ?? "",
+                args.context?.sessionScopeVersion
+                  ? { sessionScopeVersion: args.context.sessionScopeVersion }
+                  : (args.context?.material ?? ""),
+                (args.context?.sessionScopeVersion
+                  ? job.model
+                  : args.context?.model) ?? "",
+                job.config ?? {},
+              ]),
+            )
+            .digest("hex");
+        }
         commandArgs.push("--interaction-dir", directory);
         if (job.taskPolicyBridge)
           commandArgs.push(
@@ -693,30 +728,6 @@ export async function runHostRequest(args: {
         // The host builds context only from history this identity can read in
         // this room. Freeze it before dispatch; retries observe the old run.
         const historyStart = performance.now();
-        const historyMode =
-          job.interactive && args.context?.toolBridgeToken
-            ? args.context.chatHistoryMode
-            : undefined;
-        let checkpoint = null;
-        if (historyMode && sessionKey) {
-          const owner = await loadClientOptions(
-            resolve(directory, "dock-client.json"),
-          );
-          const jobs = resolve(directory, "..");
-          const pointerFile = sessionPointerPath(jobs, sessionKey, {
-            endpoint: owner.endpoint,
-            clientId: owner.clientId,
-            nodeId: job.nodeId,
-            provider: job.provider,
-          });
-          try {
-            const pointer = JSON.parse(await readFile(pointerFile, "utf8"));
-            if (pointer.key?.startsWith(sessionKey + ":"))
-              checkpoint = await confirmedChatPosition(jobs, pointer);
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-          }
-        }
         const window = historyMode
           ? await readDispatchHistory(
               agent,
@@ -816,7 +827,7 @@ export async function runHostRequest(args: {
         }
         const promptFile = `${directory}/prompt.txt`;
         const instructions = args.context?.instructions
-          ? `\n\n本次助手设定（由宿主提供，不扩展工具或执行权限）：\n${args.context.instructions}\n设定版本：${args.context.instructionsVersion ?? "未标记"}`
+          ? `\n\n本次助手设定（由宿主提供，取代之前的助手设定，不扩展工具或执行权限）：\n${args.context.instructions}\n设定版本：${args.context.instructionsVersion ?? "未标记"}`
           : "";
         await writeFile(
           promptFile,

@@ -50,7 +50,13 @@ pnpm agent --event '$原消息ID' --status
 
 `--status` 只查原运行。重复执行原来的 `agent --event` 会返回既有回复，或继续查询原回执；不会因为结果未知就再发起一次模型任务。回复发送中断时，示例复用已保存的结果和同一事务 ID。
 
-调用方自行管理长期记忆时，可为新 Codex 请求传入 `context.config.nativeMemory: "disabled"`。宿主冻结并透传此配置，既有 session key 已包含 config，因此策略变化会建立新原生会话；授权聊天历史仍作为本轮上下文提供。缺省沿用原生记忆设置，其他 Provider 不接受该 Codex 选项。需要支持此选项的 Dock；旧版本显式拒绝，不静默降级。原 job/receipt 不因策略变化而修改或重放。
+### 聊天中的原生会话复用
+
+使用 `chatHistoryMode` 与 `sessionScopeVersion` 的聊天按成员、房间、讨论串、执行连接、设备、Provider 和授权范围查找原生会话。模型、推理等级和助手设定随每轮请求传入。修改这三项后，宿主优先续接同一会话。执行权限、原生记忆策略、服务档位等仍参与隔离。调用方调整可见成员、资料或工具授权时，必须同步更新 `sessionScopeVersion`。
+
+旧版本按模型等配置分过多条会话时，首次续聊选取同一范围下最近确认交付的分支，沿用它的 Dock 会话标识。宿主仍须在 Matrix 时间线核对前次消息与回复，无法确认连续性时可新开会话。历史分支各自保留，旧请求和回执不会重放。
+
+调用方自行管理长期记忆时，可为新 Codex 请求传入 `context.config.nativeMemory: "disabled"`。缺省沿用原生记忆设置，其他 Provider 不接受该 Codex 选项。需要支持此选项的 Dock，旧版本会显式拒绝。
 
 持续观察房间：
 
