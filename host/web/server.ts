@@ -44,6 +44,7 @@ import {
   pumpHostQueue,
   changeQueuedRequest,
 } from "../host-worker.js";
+import { readActivityPage } from "../activity-history.js";
 import { retrieveHostOutputs } from "../host-outputs.js";
 import { readHostRuntime } from "../host-runtime.js";
 import {
@@ -1532,6 +1533,34 @@ async function main() {
       job.threadRootId ?? threadOf(source) ?? null,
     );
   });
+  app.post("/api/agent/activity-history", async (event) => {
+    const body = await readBody<Record<string, unknown>>(event);
+    const { roomId, eventId, agent } = await messageId(body);
+    if (!body) reject(400, "缺少运行标识。");
+    const before = body.before;
+    if (
+      typeof before !== "number" ||
+      !Number.isSafeInteger(before) ||
+      before < 1
+    )
+      reject(400, "过程游标无效。");
+    const job = await inspectHostRequest(agent.client, roomId, eventId);
+    if (!job || job.runId !== body.runId) reject(404, "原运行不可读取。");
+    const activity = await readHostActivity(agent.client, roomId, eventId);
+    if (!activity || activity.runId !== job.runId)
+      reject(404, "原运行不可读取。");
+    const { directory } = jobLocation(agent.client, roomId, eventId);
+    const { runId, nodeId, provider } = job;
+    return {
+      page: await readActivityPage(
+        directory,
+        { runId, nodeId, provider },
+        activity,
+        before,
+      ),
+    };
+  });
+
   // Observe only the original run's activity; no Matrix history polling per delta.
   app.get("/api/agent/activity-changes", async (event) => {
     const query = Object.fromEntries(new URL(event.req.url).searchParams);
@@ -1552,7 +1581,10 @@ async function main() {
     const revision = async () => {
       try {
         const file = await stat(resolve(directory, "activity.json"));
-        return `${file.mtimeMs}:${file.size}`;
+        const replay = await stat(
+          resolve(directory, "activity-synced.json"),
+        ).catch(() => null);
+        return `${file.mtimeMs}:${file.size}:${replay?.mtimeMs ?? 0}`;
       } catch {
         return "";
       }
@@ -1571,7 +1603,11 @@ async function main() {
         event.req.signal.addEventListener("abort", finish, { once: true });
         try {
           watcher = watch(directory, (_kind, filename) => {
-            if (filename === "activity.json") finish();
+            if (
+              filename === "activity.json" ||
+              filename === "activity-synced.json"
+            )
+              finish();
           });
           watcher.on("error", finish);
         } catch {

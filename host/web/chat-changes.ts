@@ -1,3 +1,4 @@
+import { historySync } from "../activity-sync.js";
 import { randomUUID } from "node:crypto";
 import { mkdir, watch } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -89,6 +90,7 @@ export async function chatChanges(client: MatrixClient, local: string) {
       mkdir(resolve(local, path), { recursive: true, mode: 0o700 }),
     ),
   );
+  const history = historySync(resolve(local, "agent-host"));
   // Native workers write atomically in independent processes. Ignore token
   // deltas here; the per-run activity subscription already delivers those.
   async function observeWorkers(path: string) {
@@ -98,9 +100,22 @@ export async function chatChanges(client: MatrixClient, local: string) {
           recursive: true,
           signal: stop.signal,
         })) {
+          if (path === "agent-host" && filename) {
+            const [scope, name] = filename.split(/[/\\]/);
+            if (
+              scope &&
+              [
+                "attention.json",
+                "observation.json",
+                "job.json",
+                "dock-receipt.json",
+              ].includes(name ?? "")
+            )
+              history.schedule(scope);
+          }
           if (
             filename &&
-            /(?:^|[/\\])(?:active|job|attention|observation)\.json$|(?:^|[/\\])queue[/\\][\da-f-]+\.json$/.test(
+            /(?:^|[/\\])(?:active|job|attention|observation|activity-synced)\.json$|(?:^|[/\\])queue[/\\][\da-f-]+\.json$/.test(
               filename,
             )
           )
@@ -109,12 +124,14 @@ export async function chatChanges(client: MatrixClient, local: string) {
       } catch {
         if (stop.signal.aborted) return;
       }
+      if (path === "agent-host") await history.scan().catch(() => {});
       changed();
       await delay(2000, undefined, { signal: stop.signal });
       changed();
     }
   }
   for (const path of paths) void observeWorkers(path).catch(() => {});
+  await history.scan();
   void observeMatrix().catch(() => {});
   function cursor(room?: string) {
     return (
@@ -124,7 +141,10 @@ export async function chatChanges(client: MatrixClient, local: string) {
     );
   }
   return {
-    close: () => stop.abort(),
+    close: () => {
+      history.close();
+      stop.abort();
+    },
     async wait(previous: string, signal: AbortSignal, room?: string) {
       if (cursor(room) === previous && !signal.aborted) {
         await new Promise<void>((done) => {

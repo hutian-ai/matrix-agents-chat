@@ -16,6 +16,21 @@ export function readSharedDock(
 export function readSharedDock(
   query: OriginalRun & { kind: "outputs" },
 ): Promise<DeviceOutput[]>;
+export function readSharedDock(
+  query: OriginalRun & { kind: "history" },
+): Promise<{ events: unknown[]; truncated: boolean } | null>;
+export function readSharedDock(
+  query: OriginalRun & { kind: "historySync"; after: number },
+): Promise<
+  | { unavailable: "absent" | "expired" }
+  | {
+      state: string;
+      after: number;
+      drained: boolean;
+      truncated: boolean;
+      entries: { sequence: number; payload: unknown }[];
+    }
+>;
 export function readSharedDock(query: {
   kind: "inventory";
   config: string;

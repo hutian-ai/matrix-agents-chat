@@ -1,3 +1,4 @@
+import { applySyncedHistory } from "./activity-sync.js";
 import { createHash } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import lockfile from "proper-lockfile";
@@ -22,6 +23,7 @@ export async function readHostActivity(
     );
     const job = await inspectHostRequest(agent, roomId, eventId);
     if (!job || value.runId !== job.runId || value.version !== 1) return null;
+    await applySyncedHistory(directory, value);
     const confirmed = ["replied", "completed", "skipped"].includes(job.state)
       ? "completed"
       : ["failed", "cancelled"].includes(job.state)

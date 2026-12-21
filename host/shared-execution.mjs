@@ -2,7 +2,8 @@
 // admitted calls finish. Other workers submit once over this private socket.
 import { createServer, request } from "node:http";
 import { mkdir, readFile, rm, stat } from "node:fs/promises";
-import { resolve } from "node:path";
+import writeFileAtomic from "write-file-atomic";
+import { dirname, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import lockfile from "proper-lockfile";
 import { ServerClient, loadClientOptions } from "@harness-dock/client";
@@ -32,7 +33,7 @@ async function readDock(query, connect) {
       ...(await runtimeInventory(client, query.nodeId)),
     };
   }
-  if (!["status", "outputs"].includes(query.kind))
+  if (!["status", "outputs", "history", "historySync"].includes(query.kind))
     throw new Error("invalid_request");
   const file = await stat(query.receipt);
   if (
@@ -72,6 +73,35 @@ async function readDock(query, connect) {
     return original;
   };
   let original = await snapshot();
+  if (query.kind === "historySync" || query.kind === "history") {
+    // The legacy on-demand read returns a full prefix. Background downloads
+    // commit their own cursor and yield the shared connection every five pages.
+    const sync = query.kind === "historySync";
+    if (!original || original.detailsExpired)
+      return sync ? { unavailable: original ? "expired" : "absent" } : null;
+    const entries = [];
+    let after = sync ? query.after : 0;
+    if (!Number.isSafeInteger(after) || after < 0)
+      throw new Error("invalid_request");
+    let drained = false;
+    for (let i = 0; !sync || i < 5; i++) {
+      const page = await peer.request("events", { ...id, after }, 8000);
+      if (!page.length) {
+        drained = true;
+        break;
+      }
+      for (const entry of page) {
+        if (!Number.isSafeInteger(entry.sequence) || entry.sequence <= after)
+          throw new Error("execution_unconfirmed");
+        after = entry.sequence;
+        if (entry.kind === "event") entries.push(entry);
+      }
+    }
+    const truncated = original.historyTruncated;
+    return sync
+      ? { entries, after, drained, state: original.state, truncated }
+      : { events: entries.map((entry) => entry.payload), truncated };
+  }
   if (query.kind === "outputs") {
     if (
       !original ||
@@ -81,6 +111,37 @@ async function readDock(query, connect) {
     return peer.request("collect", id, 8000);
   }
   if (original?.state === "unknown") {
+    // Reconcile replaces unknown with the native turn's terminal state.
+    // Preserve evidence of an abandoned running row BEFORE that transition.
+    // A normal cancel, transport error or timeout already has a result.
+    if (
+      original.provider === "codex" &&
+      !original.result &&
+      peer.daemonId &&
+      !original.detailsExpired &&
+      !original.historyTruncated
+    ) {
+      const folder = dirname(query.receipt);
+      const point = await readFile(resolve(folder, "checkpoint.json"), "utf8")
+        .then(JSON.parse)
+        .catch(() => null);
+      if (
+        point?.runId === id.runId &&
+        point.clientId === receipt.clientId &&
+        point.nodeId === receipt.nodeId &&
+        point.daemonId &&
+        point.daemonId !== peer.daemonId
+      )
+        await writeFileAtomic(
+          resolve(folder, "interruption.json"),
+          JSON.stringify({
+            runId: id.runId,
+            before: point.daemonId,
+            after: peer.daemonId,
+          }),
+          { mode: 0o600 },
+        );
+    }
     try {
       await peer.request("reconcile", id, 45000);
     } catch {

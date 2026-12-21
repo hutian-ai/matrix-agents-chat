@@ -1,3 +1,4 @@
+import { appendActivityEvent, sealActivityPage } from "./activity-events.mjs";
 import {
   selectChatContext,
   sessionPointerPath,
@@ -175,11 +176,20 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
     }
     await rename(tmp, path);
   }
+  // Keep the existing 300-observation approval lookup independent of
+  // paging. Only live callbacks populate this list, never history reads.
+  const recent = [];
   let lastAttention;
   function persist() {
     state.revision++;
+    const page = sealActivityPage(state);
     const snapshot = structuredClone(state);
     flushing = flushing.then(async () => {
+      if (page)
+        await atomic(
+          resolve(directory, `activity-before-${page.before}.json`),
+          page,
+        );
       await atomic(resolve(directory, "activity.json"), snapshot);
       const attention = snapshot.interactions.some(
         (request) => request.status === "pending",
@@ -196,72 +206,20 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
     return flushing;
   }
   function event(type, payload) {
-    // Private model reasoning is not part of the public activity transcript.
-    // Retain lifecycle facts and Dock's explicitly projected public summary only.
-    // Generic thought streams and arbitrary native reasoning fields stay private.
-    if (["thought_delta", "reasoning_delta"].includes(payload?.type)) return;
-    if (payload?.type === "text_delta" && payload.stream === "thought") return;
-    if (payload?.type === "codex_event" && payload.item?.type === "reasoning") {
-      if (
-        payload.kind !== "item" ||
-        !["started", "updated", "completed"].includes(payload.stage) ||
-        typeof payload.item.id !== "string"
-      )
-        return;
-      payload = {
-        type: "codex_event",
-        kind: "item",
-        stage: payload.stage,
-        item: {
-          id: payload.item.id,
-          type: "reasoning",
-          ...(typeof payload.item.summary === "string" &&
-          payload.item.summary.trim()
-            ? { summary: payload.item.summary.slice(0, 16000) }
-            : {}),
-        },
-      };
-    }
-    const tail = state.events.at(-1);
     if (
-      type === "event" &&
-      payload?.type === "codex_event" &&
-      payload.kind === "item" &&
-      payload.stage === "updated" &&
-      payload.item?.type === "reasoning" &&
-      tail?.type === type &&
-      tail.payload?.type === "codex_event" &&
-      tail.payload.stage === "updated" &&
-      tail.payload.item?.id === payload.item.id
-    ) {
-      // Latest public snapshot replaces only another update, never lifecycle timestamps.
-      tail.payload = payload;
-      tail.at = new Date().toISOString();
-    } else if (
-      type === "event" &&
-      payload?.type === "text_delta" &&
-      tail?.type === type &&
-      tail.payload?.type === "text_delta" &&
-      ["messageId", "phase", "stream"].every(
-        (key) => tail.payload[key] === payload[key],
-      )
-    ) {
-      // Keep the public text intact when a long answer spans more than 300 deltas.
-      tail.payload = {
-        ...payload,
-        text: String(tail.payload.text ?? "") + String(payload.text ?? ""),
-      };
-      tail.at = new Date().toISOString();
-    } else
-      state.events.push({
-        sequence: state.revision + 1,
-        at: new Date().toISOString(),
+      !appendActivityEvent(
+        state.events,
         type,
         payload,
-      });
-    if (state.events.length > 300) {
-      state.events.shift();
-      state.historyTruncated = true;
+        state.revision + 1,
+        new Date().toISOString(),
+      )
+    )
+      return;
+    const latest = state.events.at(-1);
+    if (recent.at(-1) !== latest) {
+      recent.push(latest);
+      if (recent.length > 300) recent.shift();
     }
     return persist();
   }
@@ -631,7 +589,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
         // Caller-owned tools already have a scoped application grant. Approve only the exact
         // native MCP invocation we observed; unrelated native tools keep their existing policy.
         const nativeId = request.details?.toolCallId;
-        const native = state.events
+        const native = recent
           .map((entry) => entry.payload)
           .reverse()
           .find(
