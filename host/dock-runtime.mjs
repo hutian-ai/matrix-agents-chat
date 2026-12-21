@@ -1093,6 +1093,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
           : unconfirmed
             ? "unknown"
             : "failed";
+    if (!prior && state.state === "failed") state.outputsState = "none";
     if (busy)
       await atomic(waitingFile, {
         ...identity,

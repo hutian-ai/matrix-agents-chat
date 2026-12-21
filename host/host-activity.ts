@@ -83,7 +83,11 @@ export async function readHostActivity(
             ? { ...request, status: "expired" }
             : request,
       );
-      if (!value.outputsState || value.outputsState === "pending")
+      // A pre-dispatch failure leaves the initial pending snapshot behind.
+      // Only positive non-submission evidence rules out files on the device.
+      if (job.notSubmitted && !value.attemptId && !value.outputs?.length)
+        value.outputsState = "none";
+      else if (!value.outputsState || value.outputsState === "pending")
         value.outputsState = "unconfirmed";
     }
     value.outputsState ??= value.outputs?.length ? "available" : "none";
