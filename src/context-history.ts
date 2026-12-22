@@ -30,6 +30,8 @@ export async function readContextPage(
   options: {
     cursor?: string;
     query?: string;
+    /** Optional words from the query. Omit to keep literal-only search. */
+    queryTerms?: string[];
     messageId?: string;
     offset?: number;
     since?: number;
@@ -162,70 +164,130 @@ export async function readContextPage(
   const locating = Boolean(
     query || options.messageId || options.since || options.until,
   );
-  let newestPage: TimelinePage | undefined;
-  for (let pagesRead = 1; ; pagesRead++) {
-    const firstPage = !cursor;
-    const { events, next: pageEnd } = await pageBefore(cursor, 24);
-    if (firstPage) newestPage = { events, next: pageEnd };
-    let next = pageEnd;
-    const inRoom = events.filter(inDiscussion);
-    const hits = inRoom.map(
-      (e) =>
-        (!options.messageId || e.event_id === options.messageId) &&
-        (!query ||
-          ((namedSource || e.event_id !== anchor) &&
-            e.content.body.toLocaleLowerCase().includes(query))) &&
-        (options.since === undefined || e.origin_server_ts >= options.since) &&
-        (options.until === undefined || e.origin_server_ts <= options.until),
-    );
-    const messages = inRoom
-      .filter((_, i) => hits[i] || hits[i + 1] || hits[i - 1])
-      .map((e) => {
-        const hit = query
-          ? e.content.body.toLocaleLowerCase().indexOf(query)
-          : -1;
-        const start =
-          options.messageId === e.event_id
-            ? (options.offset ?? 0)
-            : Math.max(0, hit - 100);
-        const end = start + (options.messageId === e.event_id ? 5000 : 600);
-        return {
-          id: e.event_id,
-          author: e.sender,
-          time: e.origin_server_ts,
-          text: e.content.body.slice(start, end),
-          length: e.content.body.length,
-          offset: start,
-          truncated: start > 0 || end < e.content.body.length,
-        };
-      })
-      .reverse();
-    if (next === cursor || (root && events.some((e) => e.event_id === root)))
-      next = undefined;
-    if (locating && !messages.length && next && pagesRead < 4) {
-      cursor = next;
-      continue;
-    }
-    const filter = {
-      query: options.query,
-      messageId: options.messageId,
-      since: options.since,
-      until: options.until,
-      purpose: options.purpose,
-    };
-    const firstMatch =
-      query && !options.messageId && options.purpose !== "source"
-        ? inRoom.find((_, i) => hits[i])
-        : undefined;
-    const review = firstMatch
-      ? await reviewLater(firstMatch.event_id, undefined, newestPage)
-      : undefined;
-    if (review && !newestPage) pagesRead++;
+  // Keep the strongest page in the existing scan window. A nearby word hit
+  // must not hide an exact phrase on an older page or trigger a second scan.
+  const terms =
+    query && !options.messageId && Array.isArray(options.queryTerms)
+      ? [
+          ...new Set(
+            options.queryTerms
+              .slice(0, 6)
+              .filter(
+                (t) =>
+                  typeof t === "string" &&
+                  t.length >= 2 &&
+                  t.length <= 80 &&
+                  query.includes(t),
+              ),
+          ),
+        ]
+      : [];
+  const matchAt = (e: HistoryEvent) => {
+    if (
+      (options.messageId && e.event_id !== options.messageId) ||
+      (options.since !== undefined && e.origin_server_ts < options.since) ||
+      (options.until !== undefined && e.origin_server_ts > options.until)
+    )
+      return null;
+    if (!query) return { rank: 3, at: -1 };
+    if (!namedSource && e.event_id === anchor) return null;
+    const body = e.content.body.toLocaleLowerCase();
+    const at = body.indexOf(query);
+    if (at >= 0) return { rank: 3, at };
+    if (terms.length < 2) return null;
+    const offsets = terms.map((t) => body.indexOf(t)).filter((i) => i >= 0);
+    if (!offsets.length) return null;
     return {
-      messages,
-      pagesRead,
-      nextCursor: next ? historyCursor(scope, { from: next, filter }) : null,
-      ...(review ? { review } : {}),
+      rank: offsets.length === terms.length ? 2 : 1,
+      at: Math.min(...offsets),
     };
+  };
+  let newestPage: TimelinePage | undefined;
+  let best:
+    | {
+        inRoom: HistoryEvent[];
+        matches: ReturnType<typeof matchAt>[];
+        rank: number;
+        next: string | undefined;
+      }
+    | undefined;
+  let pagesRead = 0;
+  for (;;) {
+    const page = await pageBefore(cursor, 24);
+    pagesRead++;
+    if (!cursor) newestPage = page;
+    const { events } = page;
+    const inRoom = events.filter(inDiscussion);
+    const matches = inRoom.map(matchAt);
+    const rank = Math.max(0, ...matches.map((hit) => hit?.rank ?? 0));
+    const next =
+      page.next !== cursor && !(root && events.some((e) => e.event_id === root))
+        ? page.next
+        : undefined;
+    if (!best || rank > best.rank || best.rank === 0) {
+      best = { inRoom, matches, rank, next };
+    } else if (rank === 0 && best.next === cursor) {
+      // Skip only the consecutive pages already checked with no matches.
+      best.next = next;
+    }
+    if (!locating || rank === 3 || !next || pagesRead >= 4) break;
+    cursor = next;
   }
+  const { inRoom, matches, rank, next } = best;
+  const hits = matches.map((hit) => hit?.rank === rank);
+  const messages = inRoom
+    .flatMap((e, i) => {
+      if (
+        !(hits[i] || hits[i + 1] || hits[i - 1]) ||
+        (query && !namedSource && e.event_id === anchor)
+      )
+        return [];
+      const hit = matches[i]?.at ?? -1;
+      const start =
+        options.messageId === e.event_id
+          ? (options.offset ?? 0)
+          : Math.max(0, hit - 100);
+      const end = start + (options.messageId === e.event_id ? 5000 : 600);
+      return {
+        id: e.event_id,
+        author: e.sender,
+        time: e.origin_server_ts,
+        text: e.content.body.slice(start, end),
+        length: e.content.body.length,
+        offset: start,
+        truncated: start > 0 || end < e.content.body.length,
+      };
+    })
+    .reverse();
+  const filter = {
+    query: options.query,
+    ...(terms.length >= 2 ? { queryTerms: terms } : {}),
+    messageId: options.messageId,
+    since: options.since,
+    until: options.until,
+    purpose: options.purpose,
+  };
+  const firstMatch =
+    query && !options.messageId && options.purpose !== "source"
+      ? inRoom.find((_, i) => hits[i])
+      : undefined;
+  const review = firstMatch
+    ? await reviewLater(firstMatch.event_id, undefined, newestPage)
+    : undefined;
+  if (review && !newestPage) pagesRead++;
+  return {
+    messages,
+    pagesRead,
+    ...(query && rank
+      ? {
+          match: rank === 3 ? "phrase" : rank === 2 ? "all" : "any",
+          matchIds: inRoom
+            .filter((_, i) => hits[i])
+            .map((e) => e.event_id)
+            .reverse(),
+        }
+      : {}),
+    nextCursor: next ? historyCursor(scope, { from: next, filter }) : null,
+    ...(review ? { review } : {}),
+  };
 }
