@@ -205,6 +205,8 @@ export interface HostContext {
   executionMode?: "text" | "task";
   timeoutMs?: number;
   instructions?: string;
+  /** Stable host rules. Never put per-run grants, materials or delivery constraints here. */
+  sessionInstructions?: string;
   turnInstructions?: string;
   instructionsVersion?: string;
   instructionsLabel?: string;
@@ -213,6 +215,14 @@ export interface HostContext {
   interactive?: boolean;
   /** Assigned by the host queue after confirmed delivery; never accepted over HTTP. */
   continuationReplyId?: string;
+}
+
+function instructionBlock(text: string, start: number) {
+  return {
+    start,
+    length: text.length,
+    digest: createHash("sha256").update(text).digest("hex"),
+  };
 }
 
 export function jobLocation(
@@ -845,6 +855,22 @@ export async function runHostRequest(args: {
           args.context?.executionMode === "task"
             ? config.HOST_TASK_INSTRUCTIONS
             : config.HOST_INSTRUCTIONS;
+        const rules = args.context?.sessionInstructions;
+        const session = rules
+          ? [
+              "会话规则（由宿主提供，取代此前的会话规则）：",
+              hostInstructions,
+              rules,
+              ...(historyMode
+                ? [
+                    historyMode === "direct"
+                      ? "当前交流位置：二人私聊。"
+                      : "当前交流位置：共享讨论。",
+                    "直接在聊天正文给出结果、结论或未完成原因。仅在用户要求或任务需要文件时，保存到本轮交付目录并链接具体文件。普通报告不额外打包，普通代码修改仍在原工作目录。",
+                  ]
+                : []),
+            ].join("\n")
+          : hostInstructions;
         const instructions = args.context?.instructions
           ? `\n\n本次助手设定（由宿主提供，取代之前的助手设定，不扩展工具或执行权限）：\n${args.context.instructions}\n设定版本：${args.context.instructionsVersion ?? "未标记"}`
           : "";
@@ -857,17 +883,14 @@ export async function runHostRequest(args: {
             resolve(directory, "chat-sources.json"),
             JSON.stringify({
               mode: historyMode,
-              // Older requests bundled delivery constraints with the persona.
-              // Only mark the separate member block as reusable.
+              // Older requests may bundle delivery constraints with the persona.
+              // Only explicitly separated instructions are eligible for reuse.
+              sessionBlock: rules ? instructionBlock(session, 0) : undefined,
               memberBlock:
-                turn && instructions && args.context?.instructionsVersion
-                  ? {
-                      start: hostInstructions.length,
-                      length: instructions.length,
-                      digest: createHash("sha256")
-                        .update(instructions)
-                        .digest("hex"),
-                    }
+                (rules || turn) &&
+                instructions &&
+                args.context?.instructionsVersion
+                  ? instructionBlock(instructions, session.length)
                   : undefined,
               eventId: args.event,
               reference: referenceId,
@@ -890,7 +913,7 @@ export async function runHostRequest(args: {
         const promptFile = `${directory}/prompt.txt`;
         await writeFile(
           promptFile,
-          hostInstructions +
+          session +
             instructions +
             turn +
             "\n\n消息：\n" +

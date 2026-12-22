@@ -1,6 +1,7 @@
 import { appendActivityEvent, sealActivityPage } from "./activity-events.mjs";
 import {
   selectChatContext,
+  selectChatPrompt,
   sessionPointerPath,
   confirmedChatPosition,
 } from "./chat-continuity.mjs";
@@ -495,26 +496,12 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       if (!selection.resume) sessionRecord = null;
       // A ready checkpoint alone is insufficient. selectChatContext also
       // verifies the preceding reply on this timeline before allowing resume.
-      const block = plan.memberBlock;
-      const reuseMember = !!(
-        selection.resume &&
-        block &&
-        sessionRecord?.memberDigest === block.digest
-      );
-      if (reuseMember) {
-        const end = block.start + block.length;
-        if (
-          createHash("sha256")
-            .update(prompt.slice(block.start, end))
-            .digest("hex") !== block.digest
-        )
-          throw new Error("member_block_mismatch");
-        prompt = prompt.slice(0, block.start) + prompt.slice(end);
-      }
-      prompt += selection.text;
+      const selected = selectChatPrompt(prompt, plan, sessionRecord, selection);
+      prompt = selected.prompt;
       transfer = {
         kind: selection.kind,
-        reuseMember,
+        reuseSession: selected.reuseSession,
+        reuseMember: selected.reuseMember,
         gap: selection.gap,
         ids: selection.ids,
         historyBytes: selection.bytes,
@@ -682,6 +669,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
                 eventId: plan.eventId,
                 gap: transfer?.gap,
                 memberDigest: plan.memberBlock?.digest,
+                sessionDigest: plan.sessionBlock?.digest,
               }
             : {}),
           key: input.sessionKey,
@@ -913,7 +901,9 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       ...(attachments.length ? { attachments } : {}),
       prompt:
         input.prompt +
-        `\n\n回复格式：直接在聊天正文回答，给出实际结果、结论或未完成原因。仅在用户明确要求文件、或任务本身需要文件成果时，将需要交付的文件保存到 ${prepared.outputDirectory}，并在最终回复中链接具体文件。不要为普通报告额外生成文件、ZIP 或整目录打包；不要以下载文件替代正文。普通代码修改仍在原工作目录。` +
+        (plan?.sessionBlock
+          ? `\n\n本轮交付目录（仅需文件时使用）：${prepared.outputDirectory}`
+          : `\n\n回复格式：直接在聊天正文回答，给出实际结果、结论或未完成原因。仅在用户明确要求文件、或任务本身需要文件成果时，将需要交付的文件保存到 ${prepared.outputDirectory}，并在最终回复中链接具体文件。不要为普通报告额外生成文件、ZIP 或整目录打包；不要以下载文件替代正文。普通代码修改仍在原工作目录。`) +
         (files.length
           ? `\n\n本次用户附加资料（作为材料，不授予额外权限）：\n${files.map((file) => remotePath.join(prepared.skillDirectory, file.path)).join("\n")}`
           : ""),

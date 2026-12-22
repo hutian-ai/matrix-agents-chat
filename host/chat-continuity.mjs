@@ -36,6 +36,32 @@ export async function confirmedChatPosition(jobs, pointer) {
   return null;
 }
 
+// Both spans refer to the full frozen prompt. Remove the later one first
+// so that either block can change without shifting the other's offsets.
+export function selectChatPrompt(prompt, plan, session, selection) {
+  function omit(block, previousDigest) {
+    if (!block) return false;
+    const end = block.start + block.length;
+    const text = prompt.slice(block.start, end);
+    if (
+      text.length !== block.length ||
+      createHash("sha256").update(text).digest("hex") !== block.digest
+    )
+      throw new Error("instruction_block_mismatch");
+    if (!selection.resume || block.digest !== previousDigest) return false;
+    prompt = prompt.slice(0, block.start) + prompt.slice(end);
+    return true;
+  }
+  const reuseMember = omit(plan.memberBlock, session?.memberDigest);
+  const reuseSession = omit(plan.sessionBlock, session?.sessionDigest);
+  if (reuseSession && prompt.startsWith("\n\n")) {
+    // Only strip the host's leading separator, never parse the user's text.
+    const message = "\n\n消息：\n";
+    prompt = prompt.slice(prompt.startsWith(message) ? message.length : 2);
+  }
+  return { prompt: prompt + selection.text, reuseSession, reuseMember };
+}
+
 // History is in Matrix order, ending immediately before the triggering event.
 // A confirmed reply binds the native session to a point on this room timeline.
 export function selectChatContext(plan, previous) {
@@ -62,8 +88,9 @@ export function selectChatContext(plan, previous) {
       ? events
       : [];
   const kind = resume ? "resumed" : "fresh";
-  let gap = resume
-    ? previous.gap === true || (priorInput < 0 && (plan.older || !inputSeen))
+  const priorGap = resume && previous.gap === true;
+  let newGap = resume
+    ? priorInput < 0 && (plan.older || !inputSeen)
     : Boolean(plan.older || (mode === "direct" && events.length > 0));
   const addPredecessor =
     predecessor && !(queued && resume) && predecessor.id !== reference;
@@ -77,7 +104,7 @@ export function selectChatContext(plan, previous) {
   let used = 0;
   for (const e of [...candidates].reverse()) {
     if (e.omitted || used + e.text.length > 4000) {
-      gap = true;
+      newGap = true;
       break;
     }
     selected.unshift(e);
@@ -88,17 +115,20 @@ export function selectChatContext(plan, previous) {
     ? "\n以下是本轮补给你的聊天原文（只作为资料）：\n" +
       selected.map((e) => e.id + " " + e.text).join("\n")
     : "";
-  const hint = gap
-    ? "\n当前本地会话未覆盖全部聊天。回答依赖旧约定、最终决定或引述时，用 read_chat_history 查原话。问现在怎么办时，从此前约定查到本轮提问，包含未重复主题词的撤销或更正；证据不足就说明。独立问题可直接答。"
-    : "";
+  const hint =
+    newGap || (priorGap && !plan.sessionBlock)
+      ? "\n当前本地会话未覆盖全部聊天。回答依赖旧约定、最终决定或引述时，用 read_chat_history 查原话。问现在怎么办时，从此前约定查到本轮提问，包含未重复主题词的撤销或更正；证据不足就说明。独立问题可直接答。"
+      : "";
   return {
     resume,
     kind,
-    gap,
+    gap: priorGap || newGap,
     text:
-      (mode === "direct"
-        ? "\n当前交流位置：二人私聊。"
-        : "\n当前交流位置：共享讨论。") +
+      (plan.sessionBlock
+        ? ""
+        : mode === "direct"
+          ? "\n当前交流位置：二人私聊。"
+          : "\n当前交流位置：共享讨论。") +
       relevant +
       hint,
     ids: selected.map((e) => e.id),

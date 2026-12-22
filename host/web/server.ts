@@ -1425,6 +1425,7 @@ async function main() {
               "config",
               "connectionId",
               "instructions",
+              "sessionInstructions",
               "turnInstructions",
               "instructionsVersion",
               "instructionsLabel",
@@ -1501,13 +1502,16 @@ async function main() {
           value.length >
             (key === "material"
               ? 48000
-              : key === "instructions" || key === "turnInstructions"
+              : key === "instructions" ||
+                  key === "sessionInstructions" ||
+                  key === "turnInstructions"
                 ? 22000
                 : 200)
         )
           reject(400, "执行上下文超出允许范围。");
       if (
         (context.instructions?.length ?? 0) +
+          (context.sessionInstructions?.length ?? 0) +
           (context.turnInstructions?.length ?? 0) >
         22000
       )
