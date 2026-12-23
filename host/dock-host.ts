@@ -774,6 +774,11 @@ export async function runHostRequest(args: {
           checkpoint &&
           checkpoint.eventId === args.context?.queueOrder?.laterPredecessor &&
           checkpoint.replyEventId === args.context?.continuationReplyId;
+        // A scope change invalidates the native session, not the member's
+        // access to this room. Freeze only what Matrix returns for this agent.
+        const includeRecent =
+          historyMode === "shared" ||
+          (historyMode === "direct" && !!args.context?.sessionScopeVersion);
         const window = historyMode
           ? await readDispatchHistory(
               agent,
@@ -781,7 +786,7 @@ export async function runHostRequest(args: {
               args.event,
               threadRootId ?? null,
               followsPromotion ? null : checkpoint,
-              historyMode === "shared",
+              includeRecent,
             )
           : null;
         const history = window
@@ -866,6 +871,7 @@ export async function runHostRequest(args: {
             resolve(directory, "chat-sources.json"),
             JSON.stringify({
               mode: historyMode,
+              includeRecent,
               // Older requests bundled delivery constraints with the persona.
               // Only mark the separate member block as reusable.
               memberBlock:
@@ -887,12 +893,14 @@ export async function runHostRequest(args: {
               verifiedReply: window.verifiedReply,
               historyReadMs,
               materialBytes: Buffer.byteLength(args.context?.material ?? ""),
-              events: window.retained.map((e) => {
-                const text = e.sender + ": " + e.content.body;
-                return text.length > 4000
-                  ? { id: e.event_id, omitted: true }
-                  : { id: e.event_id, text };
-              }),
+              events: window.retained
+                .filter((e) => !deferred.has(e.event_id))
+                .map((e) => {
+                  const text = e.sender + ": " + e.content.body;
+                  return text.length > 4000
+                    ? { id: e.event_id, omitted: true }
+                    : { id: e.event_id, text };
+                }),
             }),
             { mode: 0o600, flag: "wx" },
           );
