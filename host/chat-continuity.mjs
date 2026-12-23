@@ -89,18 +89,20 @@ export function selectChatContext(plan, previous) {
     !!lastReply && (replySeen || (queued && inputSeen) || reordered);
   // The model saw the timeline through the previous input. Other people can
   // speak while it is working, before its reply is published in Matrix.
+  // Legacy direct plans retained a single sentinel, not a history window.
+  const includeRecent = plan.includeRecent ?? mode === "shared";
   const pending = reordered
     ? []
     : resume
       ? events.slice(priorInput + 1)
-      : mode === "shared"
+      : includeRecent
         ? events
         : [];
   const kind = resume ? "resumed" : "fresh";
   const priorGap = resume && previous.gap === true;
   let newGap = resume
     ? !reordered && priorInput < 0 && (plan.older || !inputSeen)
-    : Boolean(plan.older || (mode === "direct" && events.length > 0));
+    : Boolean(plan.older || (!includeRecent && events.length > 0));
   const addPredecessor =
     predecessor && !(queued && resume) && predecessor.id !== reference;
   const candidates = pending.filter(

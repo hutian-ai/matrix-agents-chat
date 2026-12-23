@@ -193,10 +193,10 @@ export async function readDispatchHistory(
   anchor: string,
   root: string | null,
   previous: { eventId: string; replyEventId: string } | null,
-  shared: boolean,
+  includeRecent: boolean,
 ) {
   const retained: ContextMessage[] = [];
-  const limit = previous || shared ? 29 : 1;
+  const limit = previous || includeRecent ? 29 : 1;
   let verifiedInput: string | undefined, verifiedReply: string | undefined;
   let older = false;
   if (anchor === root) return { retained, older, verifiedInput, verifiedReply };
@@ -208,7 +208,7 @@ export async function readDispatchHistory(
     Method.Get,
     `/rooms/${encodeURIComponent(room)}/context/${encodeURIComponent(anchor)}`,
     {
-      limit: previous ? "8" : shared ? "60" : "2",
+      limit: previous ? "8" : includeRecent ? "60" : "2",
       filter: JSON.stringify({ types: [EventType.RoomMessage] }),
     },
   );
@@ -238,7 +238,7 @@ export async function readDispatchHistory(
           verifiedInput = event.event_id;
         if (
           verifiedInput ||
-          (!previous && (!shared || older)) ||
+          (!previous && (!includeRecent || older)) ||
           event.event_id === root
         )
           return {
