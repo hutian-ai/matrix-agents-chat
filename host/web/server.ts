@@ -7,7 +7,13 @@ import { resolve } from "node:path";
 import { loadDotenv } from "c12";
 import { cleanEnv, port } from "envalid";
 import { H3, HTTPError, readBody, serve } from "h3";
-import { EventType, MatrixError, MsgType, Method } from "matrix-js-sdk";
+import {
+  EventType,
+  MatrixError,
+  MsgType,
+  Method,
+  type IEvent,
+} from "matrix-js-sdk";
 import { staticMiddleware } from "srvx/static";
 import { loadLocalClient, loadLocalRoom } from "../../src/local.js";
 import {
@@ -43,6 +49,9 @@ import {
   queueEntries,
   pumpHostQueue,
   changeQueuedRequest,
+  insertQueuedRequest,
+  movableQueue,
+  moveQueuedRequest,
 } from "../host-worker.js";
 import { readActivityPage } from "../activity-history.js";
 import { retrieveHostOutputs } from "../host-outputs.js";
@@ -221,6 +230,26 @@ async function main() {
       "agentId" in body ? body.agentId : undefined,
     );
     return { roomId, eventId: body.eventId, agent, source: event };
+  }
+
+  // Only a directly addressed text message can be delivered intact by steer.
+  // Matrix threads include a fallback reply to the root even without a quote.
+  function insertionText(content: IEvent["content"], userId: string) {
+    const mentions = content["m.mentions"]?.user_ids;
+    const relation = content["m.relates_to"];
+    if (
+      content.msgtype !== MsgType.Text ||
+      !Array.isArray(mentions) ||
+      mentions.length !== 1 ||
+      mentions[0] !== userId ||
+      content["org.hutian.agents-chat.attachments"] ||
+      (relation?.["m.in_reply_to"] && !relation.is_falling_back) ||
+      typeof content.body !== "string" ||
+      !content.body.trim() ||
+      content.body.length > 16000
+    )
+      return null;
+    return content.body;
   }
 
   function checkingAdmission(
@@ -927,7 +956,7 @@ async function main() {
       (op) => op.roomId === roomId,
     );
     const activeRows = allRoomQueue.filter((op) =>
-      ["queued", "paused", "dispatching"].includes(op.state),
+      ["queued", "paused", "dispatching", "inserting"].includes(op.state),
     );
     const legacyRoots = new Map<string, string | null>();
     const oldRows = [
@@ -984,8 +1013,14 @@ async function main() {
     );
     const roomOperations = operations.filter(inView);
     const pendingRows = roomQueue.filter((q) =>
-      ["paused", "queued", "dispatching"].includes(q.state),
+      ["paused", "queued", "dispatching", "inserting"].includes(q.state),
     );
+    const moveBefore = new Map<string, string>();
+    for (const row of pendingRows) {
+      if (row.state !== "queued" || moveBefore.has(row.id)) continue;
+      const [head, ...rest] = movableQueue(pendingRows, row);
+      if (head) for (const next of rest) moveBefore.set(next.id, head.id);
+    }
     const operationKey = (op: { agentId: string; eventId: string }) =>
       JSON.stringify([op.agentId, op.eventId]);
     const requests = new Map<
@@ -1000,7 +1035,12 @@ async function main() {
         });
     }
     // A long-running request still owns its controls after its source scrolls off the history page.
-    for (const op of [...roomOperations, ...pendingRows]) {
+    const settledRows = roomQueue.filter(
+      (op) =>
+        (op.state === "cancelled" || op.state === "inserted") &&
+        sources.has(op.eventId),
+    );
+    for (const op of [...roomOperations, ...pendingRows, ...settledRows]) {
       const agent = agents.find((candidate) => candidate.id === op.agentId);
       if (agent) requests.set(operationKey(op), { agent, eventId: op.eventId });
     }
@@ -1020,13 +1060,17 @@ async function main() {
         const pending =
           item &&
           !finishedStates.has(job?.state ?? "") &&
-          (["queued", "paused"].includes(item.state) || checking.has(item.id));
+          (["queued", "paused", "inserting"].includes(item.state) ||
+            checking.has(item.id));
         const removed =
           item?.state === "cancelled" && !finishedStates.has(job?.state ?? "");
-        if (!job && !running && !outcome && !removed) return null;
+        const inserted = item?.state === "inserted" && !job;
+        if (!job && !running && !outcome && !removed && !inserted) return null;
         return {
           agentId: agent.id,
           eventId,
+          insertedInto: inserted ? item.insertion?.targetEventId : undefined,
+          queuePosition: item?.position,
           runId: job?.runId ?? null,
           instructionsVersion: job?.instructionsVersion ?? null,
           instructionsLabel: job?.instructionsLabel ?? null,
@@ -1036,13 +1080,9 @@ async function main() {
           provider: job?.provider ?? null,
           model: job?.model ?? null,
           config: job?.config ?? null,
-          state: observedState(
-            job,
-            outcome,
-            removed,
-            Boolean(pending),
-            running,
-          ),
+          state: inserted
+            ? "inserted"
+            : observedState(job, outcome, removed, Boolean(pending), running),
           replyEventId: job?.replyEventId ?? null,
           hasReceipt: job?.hasReceipt ?? false,
           notSubmitted: job?.notSubmitted ?? false,
@@ -1104,7 +1144,22 @@ async function main() {
           eventId: q.eventId,
           threadRootId: rootOf(q),
           agentId: q.agentId,
-          state: checking.has(q.id) ? "queued" : q.state,
+          state:
+            checking.has(q.id) || q.state === "inserting" ? "queued" : q.state,
+          insertion: q.insertion?.status,
+          moveBeforeId: moveBefore.get(q.id),
+          insertable:
+            q.state === "queued" &&
+            !q.waitReason &&
+            !q.resumeOnly &&
+            q.context?.interactive === true &&
+            !q.context.deliveryKeyHash &&
+            page.events.some(
+              (e) =>
+                e.event_id === q.eventId &&
+                e.sender === human.getSafeUserId() &&
+                insertionText(e.content, q.userId),
+            ),
           checking: checking.has(q.id),
           capacity: q.capacity,
           createdAt: q.createdAt,
@@ -1771,19 +1826,71 @@ async function main() {
   });
   app.post("/api/agent/queue", async (event) => {
     const body = await readBody<Record<string, unknown>>(event);
-    const roomId = await requireRoom(body?.roomId);
     if (
       !body ||
       typeof body.id !== "string" ||
       !/^[\da-f-]{36}$/i.test(body.id) ||
-      !["cancel", "start"].includes(String(body.action))
+      (body.action !== "cancel" &&
+        body.action !== "start" &&
+        body.action !== "moveToFront" &&
+        body.action !== "insert")
     )
       reject(400, "排队操作无效。");
-    await changeQueuedRequest(
-      body.id,
-      roomId,
-      body.action as "cancel" | "start",
-    );
+    if (body.action === "moveToFront") {
+      const { roomId, eventId, agent, source } = await messageId(body);
+      if (
+        typeof body.headId !== "string" ||
+        !/^[\da-f-]{36}$/i.test(body.headId)
+      )
+        reject(400, "队首消息无效。");
+      try {
+        await moveQueuedRequest(agent, {
+          roomId,
+          eventId,
+          id: body.id,
+          headId: body.headId,
+          threadRootId: await executionThread(human, roomId, source),
+        });
+      } catch (error) {
+        if (error instanceof HostRequestError) reject(409, error.message);
+        throw error;
+      }
+      pump();
+      return { accepted: true };
+    }
+    if (body.action === "insert") {
+      const { roomId, eventId, agent, source } = await messageId(body);
+      const text = insertionText(source.content!, agent.client.getSafeUserId());
+      if (
+        typeof body.targetEventId !== "string" ||
+        !body.targetEventId.startsWith("$") ||
+        body.targetEventId.length > 500 ||
+        typeof body.runId !== "string" ||
+        !/^[\da-f-]{36}$/i.test(body.runId) ||
+        !text
+      )
+        reject(422, "只能插入发给单个成员的纯文字消息。");
+      try {
+        await insertQueuedRequest(agent, {
+          id: body.id,
+          roomId,
+          eventId,
+          threadRootId: await executionThread(human, roomId, source),
+          targetEventId: body.targetEventId,
+          runId: body.runId,
+          text,
+        });
+        // Check shortly after the worker's 200 ms control poll. The normal
+        // queue pump also reconciles slow responses and host restarts.
+        setTimeout(pump, 400).unref();
+      } catch (error) {
+        if (error instanceof HostRequestError) reject(409, error.message);
+        throw error;
+      }
+      return { accepted: true };
+    }
+    const roomId = await requireRoom(body.roomId);
+    await changeQueuedRequest(body.id, roomId, body.action);
     if (body.action === "start") pump();
     return { accepted: true };
   });
@@ -1930,7 +2037,10 @@ async function main() {
     const checking = !finished && checkingAdmission(item, activity?.state);
     const queued =
       !finished &&
-      (checking || item?.state === "queued" || item?.state === "paused");
+      (checking ||
+        item?.state === "queued" ||
+        item?.state === "paused" ||
+        item?.state === "inserting");
     const pendingPermissions = (activity?.interactions ?? [])
       .filter((request: { status: string }) => request.status === "pending")
       .map((request: { id: string; title: string }) => ({

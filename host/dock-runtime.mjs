@@ -242,6 +242,22 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
         )
           continue;
         if (prior && item.attemptId !== values["run-id"]) continue;
+        if (item.kind === "steer" && item.queueId) {
+          // Competes with withdrawal by the queue. A claimed command can
+          // never be picked up again, including by a later native attempt.
+          const path = resolve(directory, "commands", name);
+          await rename(path, path + ".claimed");
+          if (!active || !peer.connected || !state.steering) {
+            state.commands.push({
+              id: item.id,
+              kind: item.kind,
+              status: "confirmed",
+              result: "rejected",
+              at: new Date().toISOString(),
+            });
+            continue;
+          }
+        }
         if (!active || !peer.connected)
           throw new Error("execution_unavailable");
         let result;
@@ -411,6 +427,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       }
       Object.assign(state, previous, {
         state: "starting",
+        steeringSupported: undefined,
         steering: false,
         finishedAt: null,
         attemptId: link.runId,
@@ -702,7 +719,11 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
           });
       }
       if (call.kind === "steering") {
-        state.steering = call.payload.available === true;
+        // Older devices have no inventory flag. Only a positive callback
+        // proves support, and a later closed window does not revoke it.
+        state.steering =
+          state.steeringSupported !== false && call.payload.available === true;
+        if (state.steering) state.steeringSupported = true;
         await persist();
       }
       if (call.kind === "permissionDelivered") {
@@ -859,6 +880,10 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
     );
     if (inventory.daemonId !== boot || !provider)
       throw new Error("provider_unavailable");
+    if (typeof provider.capabilities?.steering === "boolean") {
+      state.steeringSupported = provider.capabilities.steering;
+      await persist();
+    }
     const attachments = [],
       files = [],
       images = [];

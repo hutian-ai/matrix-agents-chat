@@ -53,17 +53,27 @@ export function selectChatContext(plan, previous) {
   const replySeen =
     replyIndex >= 0 || (!!lastReply && plan.verifiedReply === lastReply);
   const queued = !!lastReply && predecessor?.id === lastReply;
-  const resume = !!lastReply && (replySeen || (queued && inputSeen));
+  // After promotion neither the prior input nor its reply can occur before
+  // this anchor. Require both ids from the host's confirmed queue chain.
+  const reordered =
+    queued &&
+    !!plan.laterPredecessor &&
+    plan.laterPredecessor === previous?.eventId;
+  const resume =
+    !!lastReply && (replySeen || (queued && inputSeen) || reordered);
   // The model saw the timeline through the previous input. Other people can
   // speak while it is working, before its reply is published in Matrix.
-  const pending = resume
-    ? events.slice(priorInput + 1)
-    : mode === "shared"
-      ? events
-      : [];
+  const pending = reordered
+    ? []
+    : resume
+      ? events.slice(priorInput + 1)
+      : mode === "shared"
+        ? events
+        : [];
   const kind = resume ? "resumed" : "fresh";
   let gap = resume
-    ? previous.gap === true || (priorInput < 0 && (plan.older || !inputSeen))
+    ? previous.gap === true ||
+      (!reordered && priorInput < 0 && (plan.older || !inputSeen))
     : Boolean(plan.older || (mode === "direct" && events.length > 0));
   const addPredecessor =
     predecessor && !(queued && resume) && predecessor.id !== reference;

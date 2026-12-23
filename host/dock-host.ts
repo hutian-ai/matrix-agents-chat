@@ -213,6 +213,7 @@ export interface HostContext {
   interactive?: boolean;
   /** Assigned by the host queue after confirmed delivery; never accepted over HTTP. */
   continuationReplyId?: string;
+  queueOrder?: { laterPredecessor?: string; deferred: string[] };
 }
 
 export function jobLocation(
@@ -767,13 +768,19 @@ export async function runHostRequest(args: {
         // The host builds context only from history this identity can read in
         // this room. Freeze it before dispatch; retries observe the old run.
         const historyStart = performance.now();
+        // The confirmed turn promoted past this message cannot be in its
+        // earlier Matrix history. Avoid paging backwards to find it.
+        const followsPromotion =
+          checkpoint &&
+          checkpoint.eventId === args.context?.queueOrder?.laterPredecessor &&
+          checkpoint.replyEventId === args.context?.continuationReplyId;
         const window = historyMode
           ? await readDispatchHistory(
               agent,
               roomId,
               args.event,
               threadRootId ?? null,
-              checkpoint,
+              followsPromotion ? null : checkpoint,
               historyMode === "shared",
             )
           : null;
@@ -786,6 +793,7 @@ export async function runHostRequest(args: {
               threadRootId ?? null,
             );
         const historyReadMs = Math.round(performance.now() - historyStart);
+        const deferred = new Set(args.context?.queueOrder?.deferred);
         let predecessor: { id: string; text: string } | undefined;
         let remaining = 32000;
         const recent: string[] = [];
@@ -793,6 +801,7 @@ export async function runHostRequest(args: {
           ? []
           : history.slice(0, -1)
         ).reverse()) {
+          if (deferred.has(event.event_id)) continue;
           const text = `${event.sender}: ${event.content.body}`;
           if (text.length > remaining) break;
           remaining -= text.length;
@@ -872,6 +881,7 @@ export async function runHostRequest(args: {
               eventId: args.event,
               reference: referenceId,
               predecessor,
+              laterPredecessor: args.context?.queueOrder?.laterPredecessor,
               older: window.older,
               verifiedInput: window.verifiedInput,
               verifiedReply: window.verifiedReply,
