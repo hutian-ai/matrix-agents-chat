@@ -19,9 +19,12 @@
 
 ## 从干净目录启动
 
-需要 Node.js 22.16+、pnpm 11 和正在运行的 Docker。首次准备会下载固定版本的 Synapse / PostgreSQL 镜像；数据库使用持久卷，应用使用独立的非管理员数据库账号。
+需要 Node.js 22.19+、pnpm 11 和正在运行的 Docker。首次准备会下载固定版本的 Synapse / PostgreSQL 镜像；数据库使用持久卷，应用使用独立的非管理员数据库账号。
+
+本地执行宿主使用相邻的 [Harness Dock](https://github.com/hutian-ai/harness-dock) 源码。先将它放在 `../harness-dock`。修改连接 SDK 或协议后，重新构建 SDK，等当前任务完成再重启执行宿主和使用它的工作台 API。
 
 ```sh
+(cd ../harness-dock && pnpm install --frozen-lockfile && pnpm --filter @harness-dock/client... build)
 pnpm install --frozen-lockfile
 pnpm local:setup
 pnpm web

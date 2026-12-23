@@ -39,7 +39,7 @@
   },
   "devDependencies": {
     "@eslint/js": "9.39.4",
-    "@harness-dock/client": "https://github.com/hutian-ai/harness-dock/releases/download/sdk-v0.1.2/harness-dock-sdk-0.1.2.tgz",
+    "@harness-dock/client": "link:../harness-dock/packages/client",
     "@types/node": "24.13.3",
     "@types/proper-lockfile": "4.1.4",
     "@types/write-file-atomic": "4.0.3",

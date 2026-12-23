@@ -16,8 +16,8 @@ importers:
         specifier: 9.39.4
         version: 9.39.4
       '@harness-dock/client':
-        specifier: https://github.com/hutian-ai/harness-dock/releases/download/sdk-v0.1.2/harness-dock-sdk-0.1.2.tgz
-        version: https://github.com/hutian-ai/harness-dock/releases/download/sdk-v0.1.2/harness-dock-sdk-0.1.2.tgz
+        specifier: link:../harness-dock/packages/client
+        version: link:../harness-dock/packages/client
       '@types/node':
         specifier: 24.13.3
         version: 24.13.3
@@ -306,16 +306,6 @@ packages:
   '@eslint/plugin-kit@0.4.1':
     resolution: {integrity: sha512-43/qtrDUokr7LJqoF2c3+RInu/t4zfrpYdoSDfYyhg52rwLV6TnOvdG4fXm7IkSB3wErkcmJS9iEhjVtOSEjjA==}
     engines: {node: ^18.18.0 || ^20.9.0 || >=21.1.0}
-
-  '@harness-dock/client@https://github.com/hutian-ai/harness-dock/releases/download/sdk-v0.1.2/harness-dock-sdk-0.1.2.tgz':
-    resolution: {integrity: sha512-7rX/lzpGDsZcbAACt7ZkErc3jW4IDEwXxyPjEJPMLMvs6WKQyiq5XzLxgltoIWCXFFC9BZJO3BHMKdzcsF+bTQ==, tarball: https://github.com/hutian-ai/harness-dock/releases/download/sdk-v0.1.2/harness-dock-sdk-0.1.2.tgz}
-    version: 0.1.2
-    hasBin: true
-    bundledDependencies:
-      - '@harness-dock/protocol'
-      - '@types/ws'
-      - json-rpc-2.0
-      - ws
 
   '@humanfs/core@0.19.2':
     resolution: {integrity: sha512-UhXNm+CFMWcbChXywFwkmhqjs3PRCmcSa/hfBgLIb7oQ5HNb1wS0icWsGtSAUNgefHeI+eBrA8I1fxmbHsGdvA==}
@@ -1453,8 +1443,6 @@ snapshots:
     dependencies:
       '@eslint/core': 0.17.0
       levn: 0.4.1
-
-  '@harness-dock/client@https://github.com/hutian-ai/harness-dock/releases/download/sdk-v0.1.2/harness-dock-sdk-0.1.2.tgz': {}
 
   '@humanfs/core@0.19.2':
     dependencies:
