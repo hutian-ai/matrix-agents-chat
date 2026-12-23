@@ -395,12 +395,17 @@ async function main() {
     );
   });
 
+  // The parent is part of the immutable Matrix creation event. Remember only
+  // IDs to exclude, never membership, visibility, room names or permissions.
+  const childRooms = new Set<string>();
   app.get("/api/rooms", async (event) => {
-    const includeArchived =
-      new URL(event.req.url).searchParams.get("includeArchived") === "true";
+    const params = new URL(event.req.url).searchParams;
+    const includeArchived = params.get("includeArchived") === "true";
+    const topLevelOnly = params.get("topLevelOnly") === "true";
     const own = await human.getJoinedRooms();
     const rooms = await Promise.all(
       own.joined_rooms.map(async (id) => {
+        if (topLevelOnly && childRooms.has(id)) return null;
         try {
           await assertPlaintextRoom(human, id);
         } catch (error) {
@@ -420,6 +425,13 @@ async function main() {
           EventType.RoomCreate,
           "",
         );
+        if (
+          typeof creation[parentRoomField] === "string" &&
+          creation[parentRoomField]
+        ) {
+          childRooms.add(id);
+          if (topLevelOnly) return null;
+        }
         const kind = creation["org.hutian.agents-chat.kind"];
         let topic: string | undefined;
         if (kind === "channel") {
