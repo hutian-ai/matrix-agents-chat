@@ -156,6 +156,7 @@ export async function sendHostControl(
     id: string;
     runId: string;
     kind: "steer" | "stop" | "respond";
+    queueId?: string;
     text?: string;
     requestId?: string;
     response?: unknown;

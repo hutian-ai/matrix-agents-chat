@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, readdir, rm } from "node:fs/promises";
+import { mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -32,6 +32,7 @@ interface Operation {
   eventId: string;
   resumeOnly: boolean;
   queueId?: string;
+  queueRevision?: string;
   context?: HostContext;
 }
 interface Outcome {
@@ -41,8 +42,24 @@ interface Outcome {
   error?: string;
 }
 interface Queued extends Operation {
-  state: "queued" | "paused" | "dispatching" | "dispatched" | "cancelled";
+  state:
+    | "queued"
+    | "paused"
+    | "dispatching"
+    | "dispatched"
+    | "cancelled"
+    | "inserting"
+    | "inserted";
+  insertion?: {
+    targetEventId: string;
+    runId: string;
+    scope: string;
+    commandId: string;
+    startedAt: number;
+    status: "pending" | "unknown" | "rejected" | "accepted";
+  };
   createdAt: number;
+  position?: number;
   predecessor?: Operation | undefined;
   waitReason?: NonNullable<HostResult["waitReason"]>;
   pauseAt?: number;
@@ -51,17 +68,47 @@ interface Queued extends Operation {
   capacity?: HostResult["capacity"];
 }
 const queueDirectory = resolve(directory, "queue");
+const reorderFile = resolve(directory, "queue-reorder.json");
+type QueuePosition = {
+  id: string;
+  position: number;
+  queueRevision: string;
+  predecessor?: Operation | undefined;
+};
 
-const lockQueue = () =>
-  lockfile.lock(directory, {
+// A move changes several predecessor links. Finish an interrupted move before
+// allowing any other writer (including a worker claiming a turn) to proceed.
+async function lockQueue() {
+  const release = await lockfile.lock(directory, {
     retries: { retries: 35, minTimeout: 15, maxTimeout: 150 },
   });
+  try {
+    const pending = await readJson<QueuePosition[]>(reorderFile);
+    if (pending) await applyPositions(pending);
+    return release;
+  } catch (error) {
+    await release();
+    throw error;
+  }
+}
 const saveItem = (item: Queued) =>
   writeFileAtomic(
     resolve(queueDirectory, item.id + ".json"),
     JSON.stringify(item),
     { mode: 0o600 },
   );
+
+async function applyPositions(positions: QueuePosition[]) {
+  for (const { id, position, predecessor, queueRevision } of positions) {
+    const item = await readJson<Queued>(resolve(queueDirectory, id + ".json"));
+    if (!item || item.id !== id || item.state !== "queued")
+      throw new HostRequestError("队列顺序未确认，请核对原消息。");
+    await saveItem({ ...item, position, predecessor, queueRevision });
+  }
+  await rm(reorderFile);
+}
+
+const positionOf = (item: Queued) => item.position ?? item.createdAt;
 
 export async function queueEntries() {
   await mkdir(queueDirectory, { recursive: true, mode: 0o700 });
@@ -72,11 +119,12 @@ export async function queueEntries() {
   );
   return entries
     .filter((q): q is Queued => q !== null)
-    .sort((a, b) => a.createdAt - b.createdAt);
+    .sort((a, b) => positionOf(a) - positionOf(b));
 }
 export async function queuedHostRequests() {
   return (await queueEntries()).filter(
-    (q) => q.state === "queued" || q.state === "paused",
+    (q) =>
+      q.state === "queued" || q.state === "paused" || q.state === "inserting",
   );
 }
 function sameConversation(
@@ -88,6 +136,97 @@ function sameConversation(
     a.roomId === b.roomId &&
     (a.threadRootId ?? null) === (b.threadRootId ?? null)
   );
+}
+
+function predecessorOf(prior: Operation): Operation {
+  return {
+    id: prior.id,
+    agentId: prior.agentId,
+    userId: prior.userId,
+    deviceId: prior.deviceId,
+    roomId: prior.roomId,
+    ...(prior.threadRootId !== undefined
+      ? { threadRootId: prior.threadRootId }
+      : {}),
+    eventId: prior.eventId,
+    resumeOnly: prior.resumeOnly,
+  };
+}
+
+// Only reorder unclaimed turns from one conversation. An admission retry
+// already owns its frozen input and an uncertain insertion must stay a barrier.
+export function movableQueue(entries: Queued[], item: Queued) {
+  const rows = entries.filter(
+    (q) =>
+      sameConversation(q, item) &&
+      (q.state === "queued" ||
+        q.state === "paused" ||
+        q.state === "inserting" ||
+        (q.state === "dispatching" && q.waitReason)),
+  );
+  return rows.length > 1 &&
+    rows.every(
+      (q) =>
+        q.state === "queued" &&
+        !q.waitReason &&
+        !q.resumeOnly &&
+        q.context?.interactive &&
+        !q.context.deliveryKeyHash &&
+        q.userId === item.userId &&
+        q.deviceId === item.deviceId &&
+        q.threadRootId !== undefined,
+    )
+    ? rows
+    : [];
+}
+
+export async function moveQueuedRequest(
+  agent: AgentProfile,
+  input: {
+    id: string;
+    headId: string;
+    roomId: string;
+    eventId: string;
+    threadRootId: string | null;
+  },
+) {
+  const release = await lockQueue();
+  try {
+    const entries = await queueEntries();
+    const item = entries.find((q) => q.id === input.id);
+    if (
+      !item ||
+      !sameRequest(item, agent.id, input.roomId, input.eventId) ||
+      item.threadRootId !== input.threadRootId ||
+      item.userId !== agent.client.getSafeUserId() ||
+      item.deviceId !== agent.client.getDeviceId()
+    )
+      throw new HostRequestError("排队项已改变，请刷新。");
+    const rows = movableQueue(entries, item);
+    const head = rows[0];
+    const index = rows.indexOf(item);
+    if (!head || head.id !== input.headId || index < 1)
+      throw new HostRequestError("队首已改变，请刷新。");
+
+    // Rotate existing slots to leave other conversations undisturbed. The
+    // first unchanged successor must also follow its new immediate predecessor.
+    const ordered = rows.slice(0, index + 2);
+    ordered.splice(index, 1);
+    ordered.unshift(item);
+    const queueRevision = randomUUID();
+    const positions = ordered.map((q, i) => ({
+      id: q.id,
+      queueRevision,
+      position: positionOf(rows[i]!),
+      predecessor: i === 0 ? head.predecessor : predecessorOf(ordered[i - 1]!),
+    }));
+    await writeFileAtomic(reorderFile, JSON.stringify(positions), {
+      mode: 0o600,
+    });
+    await applyPositions(positions);
+  } finally {
+    await release();
+  }
 }
 
 function sameRequest(
@@ -114,6 +253,147 @@ export async function hostQueueState(
   );
 }
 
+// Reserve the original row before publishing a command. The worker's dispatch
+// claim, removal and a second browser all compete under this same lock.
+export async function insertQueuedRequest(
+  agent: AgentProfile,
+  input: {
+    id: string;
+    roomId: string;
+    eventId: string;
+    threadRootId: string | null;
+    targetEventId: string;
+    runId: string;
+    text: string;
+  },
+) {
+  const { sendHostControl } = await import("./host-activity.js");
+  const release = await lockQueue();
+  try {
+    const item = await readJson<Queued>(
+      resolve(queueDirectory, input.id + ".json"),
+    );
+    if (
+      !item ||
+      item.id !== input.id ||
+      !sameRequest(item, agent.id, input.roomId, input.eventId) ||
+      item.threadRootId !== input.threadRootId ||
+      item.userId !== agent.client.getSafeUserId() ||
+      item.deviceId !== agent.client.getDeviceId()
+    )
+      throw new HostRequestError("排队项已改变，请刷新。");
+    if (
+      item.insertion?.runId === input.runId &&
+      item.insertion.targetEventId === input.targetEventId &&
+      (item.state === "inserted" || item.state === "inserting")
+    )
+      return;
+    const session = sessionDirectory(item);
+    const active = await lockedOperation(session, session);
+    if (
+      item.state !== "queued" ||
+      item.waitReason ||
+      item.resumeOnly ||
+      !item.context?.interactive ||
+      item.context.deliveryKeyHash ||
+      !active ||
+      !sameConversation(active, item) ||
+      active.userId !== item.userId ||
+      active.deviceId !== item.deviceId ||
+      active.eventId !== input.targetEventId ||
+      active.eventId === item.eventId ||
+      (await inspectHostRequest(agent.client, item.roomId, item.eventId))
+    )
+      throw new HostRequestError("排队项或当前工作已改变，请刷新。");
+    const commandId = randomUUID();
+    const { scope } = jobLocation(agent.client, item.roomId, active.eventId);
+    await sendHostControl(
+      agent.client,
+      item.roomId,
+      active.eventId,
+      {
+        id: commandId,
+        runId: input.runId,
+        kind: "steer",
+        queueId: item.id,
+        text: input.text,
+      },
+      async () => {
+        item.state = "inserting";
+        item.insertion = {
+          commandId,
+          scope,
+          targetEventId: active.eventId,
+          runId: input.runId,
+          startedAt: Date.now(),
+          status: "pending",
+        };
+        await saveItem(item);
+      },
+    );
+  } finally {
+    await release();
+  }
+}
+
+// The control file acknowledges submission only. A native receipt decides
+// whether the message has been consumed, even after the web host restarts.
+async function reconcileInsertion(item: Queued) {
+  const insert = item.insertion;
+  if (!insert || item.state !== "inserting") return;
+  const folder = resolve(root, ".local/agent-host", insert.scope);
+  const activity = await readJson<{
+    runId: string;
+    commands: { id: string; kind: string; status: string; result?: string }[];
+  }>(resolve(folder, "activity.json"));
+  const receipt =
+    activity?.runId === insert.runId
+      ? activity.commands.find(
+          (c) => c.id === insert.commandId && c.kind === "steer",
+        )
+      : undefined;
+  if (receipt?.status === "confirmed" && receipt.result === "accepted") {
+    item.state = "inserted";
+    insert.status = "accepted";
+    delete item.context;
+  } else if (receipt?.status === "confirmed" && receipt.result === "rejected") {
+    item.state = "queued";
+    insert.status = "rejected";
+  } else {
+    const session = sessionDirectory(item);
+    const active = await lockedOperation(session, session);
+    if (
+      !receipt &&
+      active?.eventId === insert.targetEventId &&
+      Date.now() - insert.startedAt < 35_000
+    )
+      return;
+    // A late command can be withdrawn only if the runtime hasn't claimed
+    // the file. Never automatically replay an ambiguous delivery.
+    const path = resolve(folder, "commands", insert.commandId + ".json");
+    let withdrawn = false;
+    if (!receipt) {
+      try {
+        await rename(path, path + ".expired");
+        withdrawn = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        // Crash before command publication or after its withdrawal. The queue
+        // lock excludes a writer and the rename precedes every native send.
+        withdrawn = !(await readJson(path + ".claimed"));
+      }
+    }
+    if (withdrawn) {
+      item.state = "queued";
+      insert.status = "rejected";
+    } else {
+      if (insert.status === "unknown") return;
+      insert.status = "unknown";
+    }
+  }
+  await saveItem(item);
+}
+
 export async function changeQueuedRequest(
   id: string,
   roomId: string,
@@ -133,7 +413,8 @@ export async function changeQueuedRequest(
       item.roomId !== roomId ||
       !(action === "start"
         ? item.state === "paused"
-        : ["queued", "paused"].includes(item.state))
+        : ["queued", "paused"].includes(item.state) ||
+          (item.state === "inserting" && item.insertion?.status === "unknown"))
     )
       throw new HostRequestError("排队项已改变，请刷新。");
     item.state = action === "cancel" ? "cancelled" : "queued";
@@ -163,51 +444,74 @@ export async function changeQueuedRequest(
   }
 }
 
+function expired(item: Queued) {
+  return (
+    item.state === "queued" &&
+    item.pauseAt !== undefined &&
+    Date.now() >= item.pauseAt
+  );
+}
+
+function ready(item: Queued, entries: Queued[], running: Operation[]) {
+  return (
+    (item.retryAfter ?? 0) <= Date.now() &&
+    (item.state === "queued" ||
+      item.state === "dispatching" ||
+      (item.state === "paused" &&
+        !item.waitReason &&
+        entries.some(
+          (q) =>
+            q.id === item.predecessor?.id &&
+            (q.state === "cancelled" || q.state === "inserted"),
+        ))) &&
+    !running.some(
+      (op) =>
+        sameConversation(op, item) ||
+        (op.agentId === item.agentId &&
+          op.roomId === item.roomId &&
+          (op.threadRootId === undefined || item.threadRootId === undefined)),
+    )
+  );
+}
+
 export async function pumpHostQueue() {
   // Older workers own an exclusive connection until their original run ends.
   if (await legacyHostRequest()) return;
-  const running = await activeHostRequests();
-  const profiles = await loadAgentProfiles();
+  // This first read is only a hint. Recheck under the queue lock before dispatch.
+  // Never do Matrix identity lookups while holding that lock.
+  const [pending, running] = await Promise.all([
+    queueEntries(),
+    activeHostRequests(),
+  ]);
+  const work = pending.some(
+    (item) => expired(item) || ready(item, pending, running),
+  );
+  const inserting = pending.filter((item) => item.state === "inserting");
+  if (!work && !inserting.length) return;
+  const profiles = work ? await loadAgentProfiles() : [];
   const release = await lockQueue();
   let selected: Operation | undefined;
   try {
+    for (const { id } of inserting) {
+      // An unreadable receipt must not block dispatch to other conversations.
+      const item = await readJson<Queued>(
+        resolve(queueDirectory, id + ".json"),
+      );
+      if (item?.state === "inserting")
+        await reconcileInsertion(item).catch(() => {});
+    }
+    if (!work) return;
     const entries = await queueEntries();
     for (const item of entries) {
       // Check the persisted deadline before dispatch, including after sleep
       // or a host restart. Never pause a worker which has claimed its turn.
-      if (
-        item.state === "queued" &&
-        item.pauseAt !== undefined &&
-        Date.now() >= item.pauseAt
-      ) {
+      if (expired(item)) {
         item.state = "paused";
         delete item.retryAfter;
         await saveItem(item);
         continue;
       }
-      if (
-        !(
-          ["queued", "dispatching"].includes(item.state) ||
-          (item.state === "paused" &&
-            !item.waitReason &&
-            entries.some(
-              (q) => q.id === item.predecessor?.id && q.state === "cancelled",
-            ))
-        ) ||
-        (item.retryAfter ?? 0) > Date.now()
-      )
-        continue;
-      if (
-        running.some(
-          (op) =>
-            sameConversation(op, item) ||
-            (op.agentId === item.agentId &&
-              op.roomId === item.roomId &&
-              (op.threadRootId === undefined ||
-                item.threadRootId === undefined)),
-        )
-      )
-        continue;
+      if (!ready(item, entries, running)) continue;
       const agent = profiles.find(
         (a) =>
           a.id === item.agentId &&
@@ -235,7 +539,7 @@ export async function pumpHostQueue() {
           break;
         }
         visited.add(pred.id);
-        if (pred.state !== "cancelled") {
+        if (pred.state !== "cancelled" && pred.state !== "inserted") {
           blocked = pred.state !== "dispatched";
           break;
         }
@@ -263,6 +567,28 @@ export async function pumpHostQueue() {
             continuationReplyId: outcome.result.replyEventId,
           };
       }
+      if (item.queueRevision) {
+        // Matrix still has send order. A promoted turn must not receive the
+        // skipped turns as history. Its successor can follow a later input.
+        const prior = entries.find((q) => q.id === previous?.id);
+        context = {
+          ...context,
+          queueOrder: {
+            ...(prior && prior.createdAt > item.createdAt
+              ? { laterPredecessor: prior.eventId }
+              : {}),
+            deferred: entries
+              .filter(
+                (q) =>
+                  sameConversation(q, item) &&
+                  q.createdAt < item.createdAt &&
+                  positionOf(q) > positionOf(item) &&
+                  ["queued", "paused", "inserting"].includes(q.state),
+              )
+              .map((q) => q.eventId),
+          },
+        };
+      }
       if (item.state === "paused") {
         item.state = "queued";
         await saveItem(item);
@@ -279,6 +605,7 @@ export async function pumpHostQueue() {
         deviceId: item.deviceId,
         resumeOnly: item.resumeOnly,
         queueId: item.id,
+        ...(item.queueRevision ? { queueRevision: item.queueRevision } : {}),
         ...(context ? { context } : {}),
       };
       break;
@@ -413,7 +740,7 @@ export async function launchHostRequest(
       if (operations.some((op) => sameRequest(op, agent.id, roomId, eventId)))
         return;
       const entries = await queueEntries();
-      lastCreatedAt = entries.at(-1)?.createdAt ?? 0;
+      lastCreatedAt = entries.length ? positionOf(entries.at(-1)!) : 0;
       const existing = entries.findLast((q) =>
         sameRequest(q, agent.id, roomId, eventId),
       );
@@ -421,7 +748,7 @@ export async function launchHostRequest(
       pending = entries.filter(
         (q) =>
           sameMember(q) &&
-          ["queued", "paused", "dispatching"].includes(q.state),
+          ["queued", "paused", "dispatching", "inserting"].includes(q.state),
       );
       running = operations.filter(sameMember);
       const legacy = new Set(
@@ -459,18 +786,7 @@ export async function launchHostRequest(
     };
     if (context?.interactive && !resumeOnly) {
       const prior = pending.findLast(matches) ?? active;
-      const predecessor = prior && {
-        id: prior.id,
-        agentId: prior.agentId,
-        userId: prior.userId,
-        deviceId: prior.deviceId,
-        roomId: prior.roomId,
-        ...(prior.threadRootId !== undefined
-          ? { threadRootId: prior.threadRootId }
-          : {}),
-        eventId: prior.eventId,
-        resumeOnly: prior.resumeOnly,
-      };
+      const predecessor = prior && predecessorOf(prior);
       await saveItem({
         ...operation,
         state: "queued",
@@ -580,9 +896,10 @@ export const main = defineCommand({
           const row = await readJson<Queued>(
             resolve(queueDirectory, operation.queueId + ".json"),
           );
-          // The same lock serializes acknowledgement of removal with the durable dispatch claim.
+          // A prior selection may have lost its place before this child started.
           if (
             !row ||
+            row.queueRevision !== operation.queueRevision ||
             !sameRequest(
               row,
               operation.agentId,
