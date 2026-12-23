@@ -19,6 +19,32 @@ const recovering = new Map<string, Promise<boolean>>();
 const pageFile = (directory: string, before: number) =>
   resolve(directory, `activity-before-${before}.json`);
 
+type ActivityWindow = {
+  events: PublicEvent[];
+  historyTruncated: boolean;
+  historyBefore?: number;
+};
+
+// An answered turn starts collapsed. Retain its last timestamp and a real
+// sequence boundary so the existing history reader can restore the process.
+// Never change a stored snapshot or trim controls, interrupted runs or gaps.
+export function collapsedActivity<
+  T extends ActivityWindow & { state: string; interactions: unknown[] },
+>(activity: T): T {
+  const last = activity.events.at(-1);
+  if (
+    activity.state !== "completed" ||
+    activity.interactions.length ||
+    activity.historyTruncated ||
+    activity.events.length <= 12 ||
+    !last ||
+    !Number.isSafeInteger(last.sequence) ||
+    last.sequence <= 0
+  )
+    return activity;
+  return { ...activity, events: [last], historyBefore: last.sequence };
+}
+
 // Old hosts discarded the start of a run. Only join Dock's observations
 // when the entire retained public suffix agrees after the same projection.
 // Dock's sequence includes other runs and carries no wall-clock timestamps.
@@ -71,9 +97,25 @@ async function recoverPrefix(
 export async function readActivityPage(
   directory: string,
   job: OriginalRun,
-  activity: { historyTruncated: boolean; events: PublicEvent[] },
+  activity: ActivityWindow,
   before: number,
 ): Promise<ActivityPage | null> {
+  // A collapsed turn can begin inside the retained tail. Walk it backwards
+  // in the same bounded pages, then continue at the original sealed cursor.
+  const end = activity.events.findIndex((event) => event.sequence === before);
+  if (end > 0) {
+    const start = Math.max(0, end - 100);
+    return {
+      runId: job.runId,
+      before,
+      nextBefore: start
+        ? activity.events[start]!.sequence
+        : (activity.historyBefore ?? null),
+      events: activity.events
+        .slice(start, end)
+        .filter((e) => e.type === "event"),
+    };
+  }
   const path = pageFile(directory, before);
   let text: string;
   try {

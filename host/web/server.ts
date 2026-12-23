@@ -2,7 +2,7 @@ import { readContextPage } from "../../src/context-history.js";
 import { chatChanges } from "./chat-changes.js";
 import { searchRoom } from "./room-search.js";
 import { watch } from "node:fs";
-import { access, readFile, stat } from "node:fs/promises";
+import { access, readdir, readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { loadDotenv } from "c12";
 import { cleanEnv, port } from "envalid";
@@ -53,7 +53,7 @@ import {
   movableQueue,
   moveQueuedRequest,
 } from "../host-worker.js";
-import { readActivityPage } from "../activity-history.js";
+import { collapsedActivity, readActivityPage } from "../activity-history.js";
 import { retrieveHostOutputs } from "../host-outputs.js";
 import { readHostRuntime } from "../host-runtime.js";
 import {
@@ -899,7 +899,11 @@ async function main() {
       roomName(roomId),
       human.getJoinedRoomMembers(roomId),
     ]);
-    const operations = await activeHostRequests();
+    const [operations, queue, recorded] = await Promise.all([
+      activeHostRequests(),
+      queueEntries(),
+      readdir(resolve(root, ".local/agent-host")),
+    ]);
     const members = Object.entries(membership.joined).map(([id, member]) => ({
       id,
       name:
@@ -952,9 +956,7 @@ async function main() {
           ? event.content["m.mentions"].user_ids
           : [],
       }));
-    const allRoomQueue = (await queueEntries()).filter(
-      (op) => op.roomId === roomId,
-    );
+    const allRoomQueue = queue.filter((op) => op.roomId === roomId);
     const activeRows = allRoomQueue.filter((op) =>
       ["queued", "paused", "dispatching", "inserting"].includes(op.state),
     );
@@ -1027,12 +1029,19 @@ async function main() {
       string,
       { agent: AgentProfile; eventId: string }
     >();
+    // A historical request may belong to a former member. Check the actual
+    // receipt directories once instead of probing two files for every possible
+    // message / agent pair. Live and cancelled operations may have no job yet.
+    const scopes = new Set(recorded);
     for (const eventId of sources) {
-      for (const agent of agents)
+      for (const agent of agents) {
+        if (!scopes.has(jobLocation(agent.client, roomId, eventId).scope))
+          continue;
         requests.set(operationKey({ agentId: agent.id, eventId }), {
           agent,
           eventId,
         });
+      }
     }
     // A long-running request still owns its controls after its source scrolls off the history page.
     const settledRows = roomQueue.filter(
@@ -1044,6 +1053,12 @@ async function main() {
       const agent = agents.find((candidate) => candidate.id === op.agentId);
       if (agent) requests.set(operationKey(op), { agent, eventId: op.eventId });
     }
+    const answers = new Set(
+      messages
+        .filter((m) => m.sender === "agent" && m.text.trim())
+        .map((m) => m.id),
+    );
+    const timeline = query.get("view") === "timeline";
     const jobs = await Promise.all(
       [...requests.values()].map(async ({ agent, eventId }) => {
         const job = await inspectHostRequest(agent.client, roomId, eventId);
@@ -1066,6 +1081,10 @@ async function main() {
           item?.state === "cancelled" && !finishedStates.has(job?.state ?? "");
         const inserted = item?.state === "inserted" && !job;
         if (!job && !running && !outcome && !removed && !inserted) return null;
+        const activity =
+          pending || removed
+            ? null
+            : await readHostActivity(agent.client, roomId, eventId);
         return {
           agentId: agent.id,
           eventId,
@@ -1095,9 +1114,12 @@ async function main() {
                 null),
           checkedAt: outcome?.checkedAt ?? 0,
           activity:
-            pending || removed
-              ? null
-              : await readHostActivity(agent.client, roomId, eventId),
+            timeline &&
+            activity &&
+            job?.replyEventId &&
+            answers.has(job.replyEventId)
+              ? collapsedActivity(activity)
+              : activity,
         };
       }),
     );
