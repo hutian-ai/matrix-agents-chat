@@ -49,7 +49,11 @@ export class LocalHostClient {
         cache: "no-store",
         redirect: "error",
         signal: AbortSignal.any([
-          AbortSignal.timeout(35000),
+          // A retrieval may span many device round trips. Keep the normal
+          // command deadline for every other operation, including each read.
+          AbortSignal.timeout(
+            path === "/api/agent/outputs/retrieve" ? 300000 : 35000,
+          ),
           ...(signal ? [signal] : []),
         ]),
         ...(body === undefined

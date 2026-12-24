@@ -3,11 +3,12 @@
 import { createServer, request } from "node:http";
 import { mkdir, readFile, rm, stat } from "node:fs/promises";
 import writeFileAtomic from "write-file-atomic";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import lockfile from "proper-lockfile";
 import { ServerClient, loadClientOptions } from "@harness-dock/client";
 import { runExecution } from "./dock-runtime.mjs";
+import { collectOutputs } from "./output-transfer.mjs";
 import { runtimeInventory } from "./runtime-inventory.mjs";
 
 const directory = resolve(import.meta.dirname, "../.local/agent-host");
@@ -19,6 +20,10 @@ const readErrors = new Set([
   "execution_unconfirmed",
   "invalid_run_receipt_permissions",
   "connection_identity_changed",
+  "file_limits_exceeded",
+  "preparation_not_found",
+  "output_changed",
+  "device_disconnected",
 ]);
 
 async function readDock(query, connect) {
@@ -108,7 +113,19 @@ async function readDock(query, connect) {
       !["completed", "failed", "cancelled"].includes(original.state)
     )
       throw new Error("execution_unconfirmed");
-    return peer.request("collect", id, 8000);
+    if (!query.transfer) return peer.request("collect", id, 8000);
+    const attempt = dirname(resolve(query.receipt));
+    const root =
+      basename(dirname(attempt)) === "attempts"
+        ? dirname(dirname(attempt))
+        : attempt;
+    if (
+      dirname(root) !== directory ||
+      !/^[a-f0-9]{64}$/.test(basename(root)) ||
+      (attempt !== root && basename(attempt) !== id.runId)
+    )
+      throw new Error("receipt_identity_conflict");
+    return collectOutputs(peer, id.runId, root, undefined, query.onProgress);
   }
   if (original?.state === "unknown") {
     // Reconcile replaces unknown with the native turn's terminal state.
@@ -166,7 +183,17 @@ function callOwner(path, args) {
         try {
           res.setEncoding("utf8");
           let body = "";
-          for await (const chunk of res) body += chunk;
+          for await (const chunk of res) {
+            body += chunk;
+            // Only opted-in reads stream newline-delimited progress. The last
+            // record remains the original JSON result, including on old owners.
+            if (!args.onProgress) continue;
+            let end;
+            while ((end = body.indexOf("\n")) >= 0) {
+              await args.onProgress(JSON.parse(body.slice(0, end)));
+              body = body.slice(end + 1);
+            }
+          }
           if (res.statusCode !== 200) {
             // Previous workers return an empty 500 for an unknown socket route.
             if (path === "/read" && res.statusCode === 500 && !body)
@@ -177,14 +204,21 @@ function callOwner(path, args) {
               readErrors.has(body) ? body : "execution_unconfirmed",
             );
           }
-          accept(JSON.parse(body));
+          const result = JSON.parse(body);
+          if (args.onProgress && result?.transferError)
+            throw new Error(result.transferError);
+          accept(result);
         } catch (error) {
           reject(error);
         }
       },
     );
     req.on("error", reject);
-    req.end(JSON.stringify(args));
+    req.end(
+      JSON.stringify(
+        args.onProgress ? { ...args, streamProgress: true } : args,
+      ),
+    );
   });
 }
 
@@ -198,6 +232,10 @@ async function ownConnection(path, args, release) {
       if (existing) {
         if (
           existing.options.token !== options.token ||
+          existing.options.identity?.bindingId !==
+            options.identity?.bindingId ||
+          existing.options.identity?.handle !== options.identity?.handle ||
+          existing.options.identity?.origin !== options.identity?.origin ||
           existing.options.ca !== options.ca
         )
           throw new Error("connection_identity_changed");
@@ -242,15 +280,23 @@ async function ownConnection(path, args, release) {
         (!Array.isArray(argv) || !argv.every((x) => typeof x === "string"))
       )
         throw new Error("invalid_request");
+      if (
+        req.url === "/read" &&
+        argv.kind === "outputs" &&
+        argv.streamProgress
+      ) {
+        argv.onProgress = (progress) => {
+          if (res.destroyed) throw new Error("execution_unconfirmed");
+          res.write(JSON.stringify(progress) + "\n");
+        };
+      }
       res.end(JSON.stringify(await perform(req.url, argv, shared)));
     } catch (error) {
-      res
-        .writeHead(500)
-        .end(
-          readErrors.has(error.message)
-            ? error.message
-            : "execution_unconfirmed",
-        );
+      const reason = readErrors.has(error.message)
+        ? error.message
+        : "execution_unconfirmed";
+      if (res.headersSent) res.end(JSON.stringify({ transferError: reason }));
+      else res.writeHead(500).end(reason);
     } finally {
       finish();
     }
@@ -328,4 +374,9 @@ async function useConnection(path, args, independentWorker) {
 
 export const runSharedExecution = (args) => useConnection("/run", args, true);
 export const readSharedDock = (query) =>
-  useConnection("/read", query, query.kind === "status");
+  useConnection(
+    "/read",
+    query,
+    query.kind === "status" ||
+      (query.kind === "outputs" && query.independentWorker === true),
+  );

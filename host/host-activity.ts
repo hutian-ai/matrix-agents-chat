@@ -67,6 +67,13 @@ export async function readHostActivity(
         ? job.state
         : null;
     if (confirmed) {
+      // A worker holds this run's lock through the final activity write.
+      // A stale snapshot must offer resume after a process interruption.
+      if (value.outputProgress && !(await lockfile.check(directory))) {
+        delete value.outputProgress;
+        value.outputsState = "unconfirmed";
+        value.outputsIssue = "unconfirmed";
+      }
       if (confirmed === "completed" && !value.finishedAt && !value.attemptId) {
         const timing = await recoveredTiming(
           directory,
@@ -87,13 +94,28 @@ export async function readHostActivity(
       // Only positive non-submission evidence rules out files on the device.
       if (job.notSubmitted && !value.attemptId && !value.outputs?.length)
         value.outputsState = "none";
-      else if (!value.outputsState || value.outputsState === "pending")
+      else if (
+        !value.outputProgress &&
+        (!value.outputsState || value.outputsState === "pending")
+      )
         value.outputsState = "unconfirmed";
     }
     value.outputsState ??= value.outputs?.length ? "available" : "none";
     // Output content lives behind a separate authenticated endpoint.
     return {
       ...value,
+      canCheckOutputs:
+        (confirmed === "cancelled" || confirmed === "failed") &&
+        (!job.notSubmitted || Boolean(value.attemptId)) &&
+        value.outputsState === "none" &&
+        !value.outputsChecked &&
+        // A steering flag alone can be present even when the provider never started.
+        Boolean(
+          value.historyBefore ||
+          value.events?.some(
+            (entry: { type: string }) => entry.type === "event",
+          ),
+        ),
       outputs: (value.outputs ?? []).map((output: Record<string, unknown>) => {
         const metadata = { ...output };
         delete metadata.contentBase64;

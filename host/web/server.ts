@@ -3,6 +3,7 @@ import { readContextPage } from "../../src/context-history.js";
 import { roomDirectory, type DirectoryRoom } from "./room-directory.js";
 import { chatChanges } from "./chat-changes.js";
 import { searchRoom } from "./room-search.js";
+import { sharedGroupHistory } from "./group-history.js";
 import { watch } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -56,6 +57,7 @@ import {
   moveQueuedRequest,
 } from "../host-worker.js";
 import { collapsedActivity, readActivityPage } from "../activity-history.js";
+import { readStoredOutput, type StoredOutput } from "../output-transfer.mjs";
 import { retrieveHostOutputs } from "../host-outputs.js";
 import { readHostRuntime } from "../host-runtime.js";
 import {
@@ -1398,13 +1400,14 @@ async function main() {
       Parameters<typeof readContextPage>[3] & {
         link?: string;
         roomName?: string;
+        fromGroup?: boolean;
       }
     >(event);
     if (!body) reject(400, "请选择本轮消息。");
     const { roomId, eventId, agent, source } = await messageId(body);
     let room = roomId,
       anchor = eventId;
-    if (body.link || body.roomName) {
+    if (body.link || body.roomName || body.fromGroup === true) {
       if (body.link && body.roomName) reject(400, "请选择一个来源。");
       const samePrivateAudience = async (id: string) => {
         const [creation, members] = await Promise.all([
@@ -1420,6 +1423,21 @@ async function main() {
       };
       const privateOnly = "跨会话原话仅支持双方相同的已授权私聊。";
       if (!(await samePrivateAudience(roomId))) reject(403, privateOnly);
+      if (body.fromGroup === true) {
+        if (body.link || body.roomName || body.cursor || body.messageId)
+          reject(400, "群聊回查不能与其他来源混用。");
+        const result = await sharedGroupHistory(
+          human,
+          agent.client,
+          {
+            text: source.content?.body ?? "",
+            before: source.origin_server_ts ?? 0,
+          },
+          body,
+        );
+        if (!(await samePrivateAudience(roomId))) reject(403, privateOnly);
+        return result;
+      }
       if (body.link) {
         if (
           typeof body.link !== "string" ||
@@ -2349,25 +2367,20 @@ async function main() {
     if (!job || job.runId !== query.get("runId"))
       reject(404, "没有这份原运行交付。");
     try {
+      const { directory } = jobLocation(agent.client, roomId, eventId);
       const outputs = JSON.parse(
-        await readFile(
-          resolve(
-            jobLocation(agent.client, roomId, eventId).directory,
-            "outputs.json",
-          ),
-          "utf8",
-        ),
-      ) as Array<Record<string, unknown>>;
+        await readFile(resolve(directory, "outputs.json"), "utf8"),
+      ) as StoredOutput[];
       const output = outputs.find(
         (o) => o.reference === query.get("reference"),
       );
-      if (
-        !output ||
-        typeof output.contentBase64 !== "string" ||
-        output.contentBase64.length > 24 * 1024 * 1024
-      )
-        reject(404, "文件未回流或超过大小限制。");
-      return output;
+      if (!output) reject(404, "文件未回流或超过大小限制。");
+      const offset = query.get("offset");
+      return await readStoredOutput(
+        directory,
+        output,
+        offset === null ? undefined : Number(offset),
+      );
     } catch {
       reject(404, "这份成果当前不可读取。");
     }
@@ -2383,6 +2396,7 @@ async function main() {
         roomId,
         eventId,
         body.runId,
+        body.background === true,
       );
     } catch (error) {
       reject(

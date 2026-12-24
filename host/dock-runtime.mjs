@@ -20,6 +20,9 @@ import { basename, dirname, posix, resolve, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { randomUUID, createHash } from "node:crypto";
+import writeFileAtomic from "write-file-atomic";
+import { missingLaunchPath } from "./runtime-failure.mjs";
+import { collectOutputs, outputIssue } from "./output-transfer.mjs";
 import { runtimeInventory } from "./runtime-inventory.mjs";
 
 async function optionalRecord(path) {
@@ -335,7 +338,9 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
     const response = await fetch(callerBridge.url, {
       method: "POST",
       redirect: "error",
-      signal: AbortSignal.timeout(60000),
+      signal: AbortSignal.timeout(
+        body.action === "call" && body.name === "call_model" ? 240_000 : 60_000,
+      ),
       headers: {
         authorization: `Bearer ${callerBridge.token}`,
         "content-type": "application/json",
@@ -639,6 +644,19 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
           name: "hutian_context",
           definitions: catalog.definitions,
         };
+        // Only the authenticated caller can provide per-turn guidance.
+        // Keep it out of the reusable session prefix and the tool schemas.
+        // Admission retries already have the frozen prompt.
+        const hint = catalog.toolNotice;
+        if (
+          !waiting &&
+          typeof hint?.text === "string" &&
+          hint.text.length <= 1800 &&
+          catalog.definitions.some((t) => t.name === hint.name)
+        ) {
+          input.prompt +=
+            "\n\n本轮工具使用说明（仅适用于当前请求）\n" + hint.text;
+        }
       }
     }
     if (transfer && !waiting)
@@ -893,7 +911,38 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       : [];
     if (!waiting && stagingManifest) await rm(stagingManifest);
     admissionCall = "inventory";
-    const inventory = await peer.request("inventory", {}, 120000);
+    // Legacy Daemons cache inventory until explicitly refreshed. Invalidate only
+    // the failing connection's snapshot on the next request, never retry execute.
+    const owner = [endpoint, clientId, peer.nodeId, input.provider];
+    const ownerKey = createHash("sha256")
+      .update(JSON.stringify(owner))
+      .digest("hex");
+    const refreshPath = resolve(
+      dirname(resolve(directory)),
+      "refresh-" + ownerKey + ".json",
+    );
+    const pendingRefresh = await optionalRecord(refreshPath).catch(() => null);
+    let inventory = await peer.request("inventory", {}, 120000);
+    const selected = () =>
+      inventory.providers?.find((p) => p.key === input.provider);
+    if (pendingRefresh && inventory.daemonId === boot) {
+      if (
+        pendingRefresh.boot === boot &&
+        pendingRefresh.checkedAt === selected()?.checkedAt
+      ) {
+        if (inventory.activeRunIds?.length) throw new Error("device_busy");
+        if (inventory.unresolvedRunIds?.length)
+          throw new Error("unresolved_execution");
+        inventory = await peer.request("inventory", { refresh: true }, 120000);
+        if (
+          inventory.activeRunIds?.length &&
+          pendingRefresh.checkedAt === selected()?.checkedAt
+        )
+          throw new Error("device_busy");
+      }
+      if (inventory.daemonId === boot)
+        await rm(refreshPath, { force: true }).catch(() => {});
+    }
     admissionCall = undefined;
     if (
       inventory.concurrency?.enabled &&
@@ -906,10 +955,14 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
         used: inventory.activeRunIds.length,
         maximum: inventory.concurrency.maximum,
       };
-    const provider = inventory.providers?.find(
-      (p) => p.key === input.provider && p.status === "ready",
-    );
-    if (inventory.daemonId !== boot || !provider)
+    const provider = selected();
+    if (
+      inventory.daemonId === boot &&
+      (provider?.status === "not_found" ||
+        provider?.error === "provider_installation_changed")
+    )
+      throw new Error("provider_installation_unavailable");
+    if (inventory.daemonId !== boot || provider?.status !== "ready")
       throw new Error("provider_unavailable");
     if (typeof provider.capabilities?.steering === "boolean") {
       state.steeringSupported = provider.capabilities.steering;
@@ -1009,6 +1062,17 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
     )
       throw new Error("response_invalid");
     state.state = response.result.state;
+    if (
+      !nativeStarted &&
+      state.state === "failed" &&
+      missingLaunchPath(response.result.error)
+    ) {
+      await writeFileAtomic(
+        refreshPath,
+        JSON.stringify({ boot, checkedAt: provider.checkedAt }),
+        { mode: 0o600 },
+      ).catch(() => {});
+    }
     // Chat is the primary result. Only fetch files explicitly linked by the final
     // answer; an incidental output directory does not turn a chat into a bundle.
     const finalText = (
@@ -1022,17 +1086,18 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       .join("\n");
     const outputRoot =
       prepared.outputDirectory.replaceAll("\\", "/").replace(/\/$/, "") + "/";
-    const referencedOutput = [...finalText.matchAll(/\]\(([^)]+)\)/g)].some(
-      (match) => {
-        try {
-          return decodeURIComponent(match[1])
-            .replaceAll("\\", "/")
-            .startsWith(outputRoot);
-        } catch {
-          return false;
-        }
-      },
-    );
+    const references = new Set();
+    for (const match of finalText.matchAll(/\]\(([^)]+)\)/g)) {
+      try {
+        const path = decodeURIComponent(match[1].replace(/^<(.+)>$/, "$1"))
+          .replaceAll("\\", "/")
+          .replace(/^file:\/\/(?=\/)/i, "")
+          .replace(/^\/(?=[a-z]:\/)/i, "");
+        if (path.startsWith(outputRoot)) references.add(path);
+      } catch {
+        // Invalid link encoding cannot select a device file.
+      }
+    }
     // Models can cite a delivered file as `…/output/name`. Only match an
     // explicit top-level filename against the device manifest for this run.
     const namedOutputs = new Set(
@@ -1043,26 +1108,35 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
     );
     if (
       ["completed", "failed", "cancelled"].includes(state.state) &&
-      (referencedOutput || namedOutputs.size > 0)
+      (references.size > 0 || namedOutputs.size > 0)
     ) {
+      for (const name of namedOutputs) references.add(outputRoot + name);
       try {
-        const collected = await peer.request("collect", { runId: input.runId });
-        const outputs = referencedOutput
-          ? collected
-          : collected.filter(
-              (file) =>
-                namedOutputs.has(file.name) &&
-                file.reference.replaceAll("\\", "/") === outputRoot + file.name,
-            );
+        state.outputProgress = { stage: "preparing" };
+        await persist();
+        const { outputs, issue } = await collectOutputs(
+          peer,
+          input.runId,
+          directory,
+          (file) => references.has(file.reference.replaceAll("\\", "/")),
+          (progress) => {
+            state.outputProgress = progress;
+            return persist();
+          },
+        );
+        if (issue) state.outputsIssue = issue;
+        else if (outputs.length < references.size)
+          state.outputsIssue = "changed";
         await atomic(resolve(directory, "outputs.json"), outputs);
         state.outputs = outputs.map((output) => {
           const metadata = { ...output };
           delete metadata.contentBase64;
           return metadata;
         });
-        state.outputsState = outputs.length ? "available" : "none";
+        state.outputsState = state.outputsIssue ? "unconfirmed" : "available";
       } catch (error) {
         state.outputsState = "unconfirmed";
+        state.outputsIssue = outputIssue(error);
         diagnostics.push(
           JSON.stringify({
             phase: "outputs_unconfirmed",
@@ -1072,6 +1146,8 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
                 : String(error).slice(0, 1000),
           }),
         );
+      } finally {
+        delete state.outputProgress;
       }
     } else if (["completed", "failed", "cancelled"].includes(state.state))
       state.outputsState = "none";
@@ -1111,6 +1187,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       admissionCall &&
       [
         "provider_unavailable",
+        "provider_installation_unavailable",
         "model_unavailable",
         "unsupported_config",
         "configuration_unavailable",
@@ -1131,6 +1208,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       (!attempted &&
         [
           "runtime_unavailable",
+          "provider_installation_unavailable",
           "provider_unavailable",
           "session_identity_unconfirmed",
           "image_input_unsupported",

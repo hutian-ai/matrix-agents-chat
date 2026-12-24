@@ -13,6 +13,7 @@ import { defineCommand, runMain } from "citty";
 import { cleanEnv, str } from "envalid";
 import { EventType, MsgType, type MatrixClient } from "matrix-js-sdk";
 import { currentAttempt, observeJob } from "./continuation.js";
+import { missingLaunchPath } from "./runtime-failure.mjs";
 import { runSharedExecution } from "./shared-execution.mjs";
 import lockfile from "proper-lockfile";
 import { x } from "tinyexec";
@@ -130,6 +131,10 @@ function executionReason(response: {
   // Older Dock versions return the native writer conflict as a terminal
   // failure. Explain the receipt without exposing its text or changing admission.
   if (response.state === "failed") {
+    if (missingLaunchPath(error))
+      return "执行设备找不到启动所需的文件或路径。请在该设备的 Harness Dock 中刷新环境，检查安装位置和工作目录后重新发送。";
+    if (typeof error === "string" && /process stopped responding/i.test(error))
+      return "执行进程失去响应。请先在执行设备上核对原运行记录，确认是否已产生结果。";
     if (
       typeof error === "string" &&
       /This Codex session is in use by another Codex client|thread [a-f0-9-]+ already has an active writer/i.test(
@@ -163,6 +168,8 @@ function executionReason(response: {
     return "所选模型当前不可用，请在成员设置中更新模型后重新发送。";
   if (error === "unsupported_config" || error === "configuration_unavailable")
     return "执行设备的 Dock 无法使用本轮请求的运行配置，本轮未启动。请核对设备的 Dock 版本和成员的 Runtime 配置。";
+  if (error === "provider_installation_unavailable")
+    return "执行设备无法确定可用的安装位置，本轮未启动。请在该设备的 Harness Dock 中检查路径并刷新环境后重新发送。";
   if (error === "provider_unavailable" || error === "runtime_unavailable")
     return "所选执行环境当前不可用，请检查设备连接和成员设置。";
   if (error === "session_identity_unconfirmed")

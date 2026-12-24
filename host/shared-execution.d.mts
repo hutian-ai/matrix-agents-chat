@@ -14,6 +14,16 @@ export function readSharedDock(
   query: OriginalRun & { kind: "status" },
 ): Promise<DeviceExecutionSnapshot | null>;
 export function readSharedDock(
+  query: OriginalRun & {
+    kind: "outputs";
+    transfer: true;
+    independentWorker?: boolean;
+    onProgress?: (
+      progress: import("./output-transfer.mjs").OutputProgress,
+    ) => Promise<void>;
+  },
+): Promise<import("./output-transfer.mjs").OutputCollection | DeviceOutput[]>;
+export function readSharedDock(
   query: OriginalRun & { kind: "outputs" },
 ): Promise<DeviceOutput[]>;
 export function readSharedDock(
