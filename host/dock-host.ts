@@ -21,6 +21,7 @@ import { loadLocalRoom } from "../src/local.js";
 import { loadAgentProfiles, type AgentProfile } from "./agents.js";
 import {
   readHistoryThrough,
+  readDispatchContext,
   readDispatchHistory,
   executionThread,
   threadOf,
@@ -490,7 +491,21 @@ export async function runHostRequest(args: {
     const roomId = args.room ?? (await loadLocalRoom(agent));
     await assertPlaintextRoom(agent, roomId);
     failure = "只接受配置中指定的人在该房间发送的非空文本消息。";
-    const source = await agent.fetchRoomEvent(roomId, args.event);
+    const { scope, directory } = jobLocation(agent, roomId, args.event);
+    const jobFile = `${directory}/job.json`;
+    // Resume and inspection only use the original job. Recheck existence
+    // under the lock below even if another worker wins this race.
+    const admission =
+      !args.status &&
+      !args.resumeOnly &&
+      args.context?.interactive &&
+      args.context.toolBridgeToken &&
+      args.context.chatHistoryMode &&
+      !(await exists(jobFile))
+        ? await readDispatchContext(agent, roomId, args.event)
+        : undefined;
+    const source =
+      admission?.source ?? (await agent.fetchRoomEvent(roomId, args.event));
     if (
       source.event_id !== args.event ||
       source.sender !== config.HOST_ALLOWED_SENDER ||
@@ -503,11 +518,9 @@ export async function runHostRequest(args: {
     )
       throw new Error("HOST_MESSAGE_REJECTED");
 
-    const { scope, directory } = jobLocation(agent, roomId, args.event);
     await mkdir(directory, { recursive: true, mode: 0o700 });
     failure = "这条消息已有宿主在处理，或无法取得操作记录锁。";
     release = await lockfile.lock(directory);
-    const jobFile = `${directory}/job.json`;
     const receipt = `${directory}/dock-receipt.json`;
     const prepared = `${directory}/reply.json`;
     const returning = await exists(jobFile);
@@ -532,7 +545,9 @@ export async function runHostRequest(args: {
     // A saved job keeps its original delivery route, including pre-discussion roots.
     const threadRootId = returning
       ? (job.threadRootId ?? threadOf(source))
-      : ((await executionThread(agent, roomId, source)) ?? undefined);
+      : ((admission
+          ? admission.root
+          : await executionThread(agent, roomId, source)) ?? undefined);
     if (!returning) {
       if (
         args.threadRootId !== undefined &&
@@ -782,16 +797,19 @@ export async function runHostRequest(args: {
         const includeRecent =
           historyMode === "shared" ||
           (historyMode === "direct" && !!args.context?.sessionScopeVersion);
-        const window = historyMode
-          ? await readDispatchHistory(
-              agent,
-              roomId,
-              args.event,
-              threadRootId ?? null,
-              followsPromotion ? null : checkpoint,
-              includeRecent,
-            )
-          : null;
+        const previousTurn = followsPromotion ? null : checkpoint;
+        const window = !historyMode
+          ? null
+          : admission
+            ? await admission.history(previousTurn, includeRecent)
+            : await readDispatchHistory(
+                agent,
+                roomId,
+                args.event,
+                threadRootId ?? null,
+                previousTurn,
+                includeRecent,
+              );
         const history = window
           ? []
           : await readHistoryThrough(
