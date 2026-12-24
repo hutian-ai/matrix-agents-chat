@@ -28,7 +28,9 @@ function privateFile(value: unknown) {
 }
 
 /** 本机宿主的身份与执行配置映射；房间成员关系始终读取 Matrix。 */
-export async function loadAgentProfiles(): Promise<AgentProfile[]> {
+export async function loadAgentProfiles(
+  onlyId?: string,
+): Promise<AgentProfile[]> {
   let raw: unknown;
   try {
     raw = JSON.parse(
@@ -54,6 +56,7 @@ export async function loadAgentProfiles(): Promise<AgentProfile[]> {
   }
   if (!Array.isArray(raw)) throw new Error("AGENT_CONFIG_INVALID");
   const profiles: AgentProfile[] = [];
+  const ids = new Set<string>();
   for (const item of raw) {
     if (
       !item ||
@@ -67,12 +70,15 @@ export async function loadAgentProfiles(): Promise<AgentProfile[]> {
     ) {
       throw new Error("AGENT_CONFIG_INVALID");
     }
+    if (ids.has(item.id)) throw new Error("AGENT_IDENTITIES_MUST_BE_DISTINCT");
+    ids.add(item.id);
+    // The host checks all identities at startup. A detached worker only
+    // needs its own credentials and must match the queued user and device.
+    if (onlyId !== undefined && item.id !== onlyId) continue;
     const client = await loadSessionFile(privateFile(item.sessionFile));
     if (
       profiles.some(
-        (profile) =>
-          profile.id === item.id ||
-          profile.client.getSafeUserId() === client.getSafeUserId(),
+        (profile) => profile.client.getSafeUserId() === client.getSafeUserId(),
       )
     ) {
       throw new Error("AGENT_IDENTITIES_MUST_BE_DISTINCT");

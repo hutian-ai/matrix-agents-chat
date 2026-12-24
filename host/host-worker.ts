@@ -1,3 +1,4 @@
+import { matrixTraffic } from "./matrix-traffic.js";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -426,7 +427,7 @@ export async function changeQueuedRequest(
     } else delete item.context;
     await saveItem(item);
     if (action === "cancel" && item.waitReason) {
-      const agent = (await loadAgentProfiles()).find(
+      const agent = (await loadAgentProfiles(item.agentId)).find(
         (profile) =>
           profile.id === item.agentId &&
           profile.client.getSafeUserId() === item.userId &&
@@ -474,7 +475,7 @@ function ready(item: Queued, entries: Queued[], running: Operation[]) {
   );
 }
 
-export async function pumpHostQueue() {
+export async function pumpHostQueue(registered?: readonly AgentProfile[]) {
   // Older workers own an exclusive connection until their original run ends.
   if (await legacyHostRequest()) return;
   // This first read is only a hint. Recheck under the queue lock before dispatch.
@@ -488,7 +489,7 @@ export async function pumpHostQueue() {
   );
   const inserting = pending.filter((item) => item.state === "inserting");
   if (!work && !inserting.length) return;
-  const profiles = work ? await loadAgentProfiles() : [];
+  const profiles = work ? (registered ?? (await loadAgentProfiles())) : [];
   const release = await lockQueue();
   let selected: Operation | undefined;
   try {
@@ -877,7 +878,7 @@ export const main = defineCommand({
       );
       if (!operation || operation.id !== args.operation)
         throw new HostRequestError("宿主操作记录不完整，未派发。");
-      agent = (await loadAgentProfiles()).find(
+      agent = (await loadAgentProfiles(operation.agentId)).find(
         (profile) => profile.id === operation!.agentId,
       );
       if (
@@ -1007,5 +1008,10 @@ export const main = defineCommand({
 if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(resolve(process.argv[1])).href
-)
+) {
+  const traffic = matrixTraffic();
+  process.once("exit", () =>
+    console.log(JSON.stringify({ matrixRequests: traffic.counts })),
+  );
   await runMain(main);
+}
