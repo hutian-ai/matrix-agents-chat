@@ -8,7 +8,7 @@ import {
 
 // A linked room has its own membership and timeline. Its origin grants no access.
 export const parentRoomField = "org.hutian.agents-chat.parent_room_id";
-const archivedRoomTag = "org.hutian.agents-chat.archived";
+export const archivedRoomTag = "org.hutian.agents-chat.archived";
 
 /** Per-user directory preference; membership and message history stay intact. */
 export async function isRoomArchived(client: MatrixClient, roomId: string) {

@@ -30,6 +30,8 @@ import { assertPlaintextRoom } from "../src/room.js";
 import { downloadChatFile, type ChatFile } from "./chat-files.js";
 
 interface Job {
+  /** For routing local change notifications only. Older jobs have no hint. */
+  roomId?: string;
   sourceTimestamp?: number;
   deliveredAt?: number;
   version: 1;
@@ -525,6 +527,7 @@ export async function runHostRequest(args: {
       : {
           version: 1,
           scope,
+          roomId,
           runId: randomUUID(),
           agentDeviceId,
           sourceTimestamp: source.origin_server_ts,
