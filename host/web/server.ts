@@ -1,7 +1,11 @@
+import { matrixTraffic } from "../matrix-traffic.js";
 import { readContextPage } from "../../src/context-history.js";
+import { roomDirectory, type DirectoryRoom } from "./room-directory.js";
 import { chatChanges } from "./chat-changes.js";
 import { searchRoom } from "./room-search.js";
 import { watch } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { access, readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { loadDotenv } from "c12";
@@ -19,7 +23,6 @@ import { loadLocalClient, loadLocalRoom } from "../../src/local.js";
 import {
   readHistory,
   readHistoryThrough,
-  readThread,
   threadOf,
   executionThread,
   readExecutionThread,
@@ -31,7 +34,6 @@ import {
   parentRoomField,
   inviteMember,
   joinRoom,
-  isRoomArchived,
   setRoomArchived,
 } from "../../src/room.js";
 import {
@@ -132,34 +134,65 @@ async function main() {
   }
 
   // 阅读和发送由人的原生成员身份授权；执行另行核对所选 Agent 的成员身份。
-  async function requireRoom(value: unknown) {
+  function roomAccessError(error: unknown): never {
+    if (
+      error instanceof MatrixError &&
+      ["M_FORBIDDEN", "M_NOT_FOUND"].includes(error.errcode ?? "")
+    )
+      reject(404, "房间不存在，或你尚未加入。");
+    if (error instanceof Error && error.message === "CHAT_ENCRYPTED_ROOM")
+      reject(409, "当前网页仅支持明文房间。");
+    throw error;
+  }
+
+  function validRoomId(value: unknown) {
     if (
       typeof value !== "string" ||
       !value.startsWith("!") ||
       value.length > 500
     )
       reject(400, "请选择有效的房间。");
-    try {
-      const membership = await human.getStateEvent(
-        value,
-        EventType.RoomMember,
-        human.getSafeUserId(),
-      );
-      if (membership.membership !== "join")
-        reject(404, "房间不存在，或你尚未加入。");
-      await assertPlaintextRoom(human, value);
-    } catch (error) {
-      if (
-        error instanceof MatrixError &&
-        ["M_FORBIDDEN", "M_NOT_FOUND"].includes(error.errcode ?? "")
-      ) {
-        reject(404, "房间不存在，或你尚未加入。");
-      }
-      if (error instanceof Error && error.message === "CHAT_ENCRYPTED_ROOM")
-        reject(409, "当前网页仅支持明文房间。");
-      throw error;
-    }
     return value;
+  }
+
+  async function requireJoinedRoom(input: unknown) {
+    const value = validRoomId(input);
+    const membership = await human
+      .getStateEvent(value, EventType.RoomMember, human.getSafeUserId())
+      .catch(roomAccessError);
+    if (membership.membership !== "join")
+      reject(404, "房间不存在，或你尚未加入。");
+    return value;
+  }
+
+  async function requireRoom(value: unknown) {
+    const id = await requireJoinedRoom(value);
+    await assertPlaintextRoom(human, id).catch(roomAccessError);
+    return id;
+  }
+
+  // Read paths share a live Matrix authorization boundary. The index is
+  // populated only from joined, plaintext rooms. Every call waits for a
+  // successful sync started after it arrived, never just a time-based hit.
+  async function syncedRoom(
+    value: unknown,
+    source:
+      | "room"
+      | "timeline"
+      | "status"
+      | "activity"
+      | "markRead"
+      | "dispatch"
+      | "message"
+      | "coordinator",
+  ) {
+    const id = validRoomId(value);
+    const room = (await directoryIndex.read(source)).get(id);
+    if (!room) {
+      await requireRoom(id);
+      reject(404, "房间不可访问。");
+    }
+    return room;
   }
 
   function configuredAgent(value: unknown) {
@@ -168,11 +201,21 @@ async function main() {
     return agent;
   }
 
-  async function requireAgent(roomId: string, value: unknown) {
+  async function requireAgent(
+    roomId: string,
+    value: unknown,
+    synced?: DirectoryRoom,
+  ) {
     const agent = configuredAgent(value);
     if (!agent.hostConfigFile)
       reject(409, "这位助手通过外部 SDK 接入，尚未配置网页执行宿主。");
     try {
+      if (synced) {
+        const audience = await directoryIndex.membership(synced);
+        if (!Object.hasOwn(audience.joined, agent.client.getSafeUserId()))
+          reject(409, "所选助手尚未加入当前房间，请先邀请。");
+        return agent;
+      }
       const member = await agent.client.getStateEvent(
         roomId,
         EventType.RoomMember,
@@ -192,7 +235,55 @@ async function main() {
     return agent;
   }
 
-  async function messageId(body: unknown) {
+  // Only the short read-back of a confirmed send can follow its live row.
+  // Never trust the POST body as event data (transaction IDs can be replayed).
+  // The dispatch itself still requires a sync started after arrival.
+  const submitted = new Map<
+    string,
+    { room: DirectoryRoom; recipients: AgentProfile[]; expires: number }
+  >();
+  function submittedRoom(roomId: string, eventId: string, agentId?: string) {
+    const proof = submitted.get(eventId);
+    if (
+      !proof ||
+      proof.room.id !== roomId ||
+      proof.expires <= Date.now() ||
+      (agentId !== undefined &&
+        !proof.recipients.some((a) => a.id === agentId && agents.includes(a)))
+    )
+      return;
+    const current = directoryIndex.observedTimeline(proof.room);
+    if (
+      current &&
+      directoryIndex.cachedMessage(current, eventId)?.sender ===
+        human.getSafeUserId()
+    )
+      return current;
+  }
+
+  // Reuse only Matrix events from the synchronized page.
+  // For other messages coalesce only requests still in flight.
+  const fetching = new WeakMap<
+    DirectoryRoom,
+    Map<string, ReturnType<typeof human.fetchRoomEvent>>
+  >();
+  function readEvent(room: DirectoryRoom, id: string) {
+    const cached = directoryIndex.cachedMessage(room, id);
+    if (cached) return Promise.resolve(cached);
+    const requests =
+      fetching.get(room) ??
+      new Map<string, ReturnType<typeof human.fetchRoomEvent>>();
+    const existing = requests.get(id);
+    if (existing) return existing;
+    const request = human
+      .fetchRoomEvent(room.id, id)
+      .finally(() => requests.delete(id));
+    requests.set(id, request);
+    fetching.set(room, requests);
+    return request;
+  }
+
+  async function messageId(body: unknown, synced?: DirectoryRoom) {
     if (
       !body ||
       typeof body !== "object" ||
@@ -203,19 +294,21 @@ async function main() {
     ) {
       reject(400, "请选择一条有效消息。");
     }
-    const roomId = await requireRoom(
-      "roomId" in body ? body.roomId : undefined,
-    );
-    const event = await human
-      .fetchRoomEvent(roomId, body.eventId)
-      .catch((error) => {
-        if (
-          error instanceof MatrixError &&
-          ["M_FORBIDDEN", "M_NOT_FOUND"].includes(error.errcode ?? "")
-        )
-          reject(404, "当前房间没有这条消息。");
-        throw error;
-      });
+    const id = "roomId" in body ? body.roomId : undefined;
+    const room = synced?.id === id ? synced : undefined;
+    const roomId = room ? room.id : await requireRoom(id);
+    const event = await (
+      room
+        ? readEvent(room, body.eventId)
+        : human.fetchRoomEvent(roomId, body.eventId)
+    ).catch((error) => {
+      if (
+        error instanceof MatrixError &&
+        ["M_FORBIDDEN", "M_NOT_FOUND"].includes(error.errcode ?? "")
+      )
+        reject(404, "当前房间没有这条消息。");
+      throw error;
+    });
     if (
       event.event_id !== body.eventId ||
       event.sender !== human.getSafeUserId() ||
@@ -228,6 +321,7 @@ async function main() {
     const agent = await requireAgent(
       roomId,
       "agentId" in body ? body.agentId : undefined,
+      room,
     );
     return { roomId, eventId: body.eventId, agent, source: event };
   }
@@ -316,6 +410,7 @@ async function main() {
     return { accepted: true };
   }
 
+  const traffic = matrixTraffic();
   const app = new H3({
     debug: false,
     silent: true,
@@ -329,28 +424,29 @@ async function main() {
         },
         { status: error.status },
       ),
-  }).use((event) => {
-    if (event.req.headers.get("host") !== host)
-      reject(403, "请从本机页面访问。");
-    if (
-      !["GET", "HEAD"].includes(event.req.method) &&
-      (event.req.headers.get("origin") !== origin ||
-        event.req.headers.get("content-type")?.split(";")[0] !==
-          "application/json")
-    ) {
-      reject(403, "请从当前聊天室页面提交操作。");
-    }
-    event.res.headers.set("X-Matrix-Agents-Host-Protocol", "1");
-    event.res.headers.set("Cache-Control", "no-store");
-    event.res.headers.set("X-Content-Type-Options", "nosniff");
-    event.res.headers.set("Referrer-Policy", "no-referrer");
-    event.res.headers.set(
-      "Content-Security-Policy",
-      "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; object-src 'none'",
-    );
-  });
+  })
+    .use((event, next) => traffic.trace(new URL(event.req.url).pathname, next))
+    .use((event) => {
+      if (event.req.headers.get("host") !== host)
+        reject(403, "请从本机页面访问。");
+      if (
+        !["GET", "HEAD"].includes(event.req.method) &&
+        (event.req.headers.get("origin") !== origin ||
+          event.req.headers.get("content-type")?.split(";")[0] !==
+            "application/json")
+      ) {
+        reject(403, "请从当前聊天室页面提交操作。");
+      }
+      event.res.headers.set("X-Matrix-Agents-Host-Protocol", "1");
+      event.res.headers.set("Cache-Control", "no-store");
+      event.res.headers.set("X-Content-Type-Options", "nosniff");
+      event.res.headers.set("Referrer-Policy", "no-referrer");
+      event.res.headers.set(
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; object-src 'none'",
+      );
+    });
 
-  app.get("/api/health", () => ({ status: "ok", protocolVersion: 1 }));
   app.get("/api/runtime", async (event) => {
     const query = new URL(event.req.url).searchParams;
     const clientId = query.get("clientId");
@@ -414,82 +510,98 @@ async function main() {
     }
   });
 
-  const changes = await chatChanges(human, resolve(root, ".local"));
-  app.get("/api/chat/changes", (event) => {
+  const changes = await chatChanges(
+    resolve(root, ".local"),
+    (agentId, roomId, eventId) => {
+      const agent = agents.find((a) => a.id === agentId);
+      return agent && jobLocation(agent.client, roomId, eventId).scope;
+    },
+  );
+  app.get("/api/chat/changes", async (event) => {
     const params = new URL(event.req.url).searchParams;
-    return changes.wait(
+    const room = params.get("room") ?? undefined;
+    const execution = params.get("source") === "execution";
+    const agent = params.get("agentId");
+    const id = params.get("eventId");
+    let scope: string | undefined;
+    if (execution && (agent !== null || id !== null)) {
+      if (
+        !room?.startsWith("!") ||
+        room.length > 500 ||
+        !id?.startsWith("$") ||
+        id.length > 500
+      )
+        reject(400, "请选择有效的执行位置。");
+      scope = jobLocation(configuredAgent(agent).client, room, id).scope;
+    }
+    const { previewIds, ...change } = await changes.wait(
       params.get("cursor") ?? "",
       event.req.signal,
-      params.get("room") ?? undefined,
+      room,
+      execution,
+      scope,
     );
+    if (!previewIds || params.get("projection") !== "previews") return change;
+    const directory = directoryIndex.observedRooms();
+    if (!directory) return change;
+    const affected: DirectoryRoom[] = [];
+    for (const id of previewIds) {
+      const item = directory.get(id);
+      if (!item) return change;
+      if (!item.parentRoomId && !item.archived && item.kind !== "channel")
+        affected.push(item);
+    }
+    const previews = await readRoomPreviews(affected, event.req.signal);
+    if (directoryIndex.observedRooms() !== directory) return change;
+    return {
+      ...change,
+      previews: affected.map(({ id }) => ({
+        id,
+        preview: previews[id] ?? null,
+      })),
+    };
   });
 
-  // The parent is part of the immutable Matrix creation event. Remember only
-  // IDs to exclude, never membership, visibility, room names or permissions.
-  const childRooms = new Set<string>();
-  app.get("/api/rooms", async (event) => {
-    const params = new URL(event.req.url).searchParams;
-    const includeArchived = params.get("includeArchived") === "true";
-    const topLevelOnly = params.get("topLevelOnly") === "true";
-    const own = await human.getJoinedRooms();
-    const rooms = await Promise.all(
-      own.joined_rooms.map(async (id) => {
-        if (topLevelOnly && childRooms.has(id)) return null;
-        try {
-          await assertPlaintextRoom(human, id);
-        } catch (error) {
-          if (error instanceof Error && error.message === "CHAT_ENCRYPTED_ROOM")
-            return null;
-          if (
-            error instanceof MatrixError &&
-            ["M_FORBIDDEN", "M_NOT_FOUND"].includes(error.errcode ?? "")
-          )
-            return null;
-          throw error;
-        }
-        const archived = await isRoomArchived(human, id);
-        if (archived && !includeArchived) return null;
-        const creation = await human.getStateEvent(
-          id,
-          EventType.RoomCreate,
-          "",
-        );
-        if (
-          typeof creation[parentRoomField] === "string" &&
-          creation[parentRoomField]
-        ) {
-          childRooms.add(id);
-          if (topLevelOnly) return null;
-        }
-        const kind = creation["org.hutian.agents-chat.kind"];
-        let topic: string | undefined;
-        if (kind === "channel") {
-          try {
-            topic = (await human.getStateEvent(id, EventType.RoomTopic, ""))
-              .topic;
-          } catch (error) {
-            if (!(
-              error instanceof MatrixError && error.errcode === "M_NOT_FOUND"
-            ))
-              throw error;
-          }
-        }
+  const directoryIndex = roomDirectory(
+    human,
+    async (roomId, joined) => {
+      const [{ message, unread }, membership] = await Promise.all([
+        readChatPreview(roomId),
+        joined,
+      ]);
+      if (!message) return null;
+      return {
+        unread,
+        text: message.content.body.replace(/\s+/gu, " ").trim().slice(0, 200),
+        timestamp: message.origin_server_ts,
+        eventId: message.event_id,
+        senderId: message.sender,
+        peers: Object.entries(membership.joined)
+          .filter(([id]) => id !== human.getSafeUserId())
+          .map(([id, member]) => ({ id, name: member.display_name ?? id })),
+      };
+    },
+    changes.matrix,
+  );
 
-        return {
-          id,
-          name: await roomName(id),
-          ...(topic ? { topic } : {}),
-          ...(typeof creation[parentRoomField] === "string"
-            ? { parentRoomId: creation[parentRoomField] }
-            : {}),
-          kind: kind === "direct" || kind === "channel" ? kind : "group",
-          archived,
-        };
-      }),
-    );
+  app.get("/api/health", () => ({
+    status: "ok",
+    protocolVersion: 1,
+    sync: { ...directoryIndex.diagnostics(), http: traffic.counts },
+  }));
+
+  function roomList(
+    rooms: Map<string, DirectoryRoom>,
+    includeArchived = false,
+    topLevelOnly = false,
+  ) {
     return {
-      rooms: rooms
-        .filter((room) => room !== null)
+      rooms: [...rooms.values()]
+        .filter(
+          (room) =>
+            (includeArchived || !room.archived) &&
+            (!topLevelOnly || !room.parentRoomId),
+        )
         .sort(
           (a, b) =>
             a.name.localeCompare(b.name, "zh-CN") || a.id.localeCompare(b.id),
@@ -497,6 +609,46 @@ async function main() {
       agents: agents.map(publicAgent),
       defaultRoomId,
     };
+  }
+  app.get("/api/rooms", async (event) => {
+    const params = new URL(event.req.url).searchParams;
+    return roomList(
+      await directoryIndex.read("directory"),
+      params.get("includeArchived") === "true",
+      params.get("topLevelOnly") === "true",
+    );
+  });
+
+  // One synchronized membership snapshot drives both the list and its previews.
+  // The caller may narrow the preview set but cannot add rooms to it.
+  app.post("/api/rooms/directory", async (event) => {
+    const body = await readBody<{
+      excludePreviewRoomIds?: unknown;
+      watchId?: unknown;
+    }>(event);
+    const excluded = new Set(roomIds(body?.excludePreviewRoomIds));
+    const read = async (watchId?: unknown) => {
+      const snapshot = await directoryIndex.readPreviews(watchId);
+      const directory = roomList(snapshot.rooms);
+      const previews = await readRoomPreviews(
+        directory.rooms.filter(
+          (room) =>
+            !room.parentRoomId &&
+            room.kind !== "channel" &&
+            !excluded.has(room.id),
+        ),
+        event.req.signal,
+      );
+      if (snapshot.valid && !snapshot.valid()) return;
+      return {
+        ...directory,
+        rooms: directory.rooms.map((room) => ({
+          ...room,
+          preview: previews[room.id],
+        })),
+      };
+    };
+    return (await read(body?.watchId)) ?? read();
   });
 
   app.post("/api/rooms/archive", async (event) => {
@@ -536,11 +688,14 @@ async function main() {
 
   app.post("/api/rooms/read", async (event) => {
     const body = await readBody<{ roomId?: unknown; eventId?: unknown }>(event);
-    const roomId = await requireRoom(body?.roomId);
+    const room = await syncedRoom(body?.roomId, "markRead");
+    const roomId = room.id;
     const id = body?.eventId;
     if (typeof id !== "string" || !id.startsWith("$") || id.length > 500)
       reject(400, "消息位置无效。");
-    const original = await human.fetchRoomEvent(roomId, id);
+    const original =
+      directoryIndex.cachedMessage(room, id) ??
+      (await human.fetchRoomEvent(roomId, id));
     if (original.event_id !== id || original.type !== EventType.RoomMessage)
       reject(404, "原消息不存在。");
     await human.setRoomReadMarkersHttpRequest(roomId, id, undefined, id);
@@ -590,19 +745,25 @@ async function main() {
     }
   }
 
-  app.post("/api/rooms/previews", async (event) => {
-    const body = await readBody<{ roomIds?: unknown }>(event);
+  function roomIds(value: unknown): string[] {
     if (
-      !Array.isArray(body?.roomIds) ||
-      !body.roomIds.every(
+      !Array.isArray(value) ||
+      !value.every(
         (id: unknown) =>
           typeof id === "string" && id.startsWith("!") && id.length <= 500,
       )
     )
       reject(400, "会话目录无效。");
-    const requested = new Set(body.roomIds);
-    const joined = await human.getJoinedRooms();
-    const roomIds = joined.joined_rooms.filter((id) => requested.has(id));
+    return value;
+  }
+  app.post("/api/rooms/previews", async (event) => {
+    const body = await readBody<{ roomIds?: unknown }>(event);
+    const requested = new Set(roomIds(body?.roomIds));
+    const joined = await directoryIndex.read("previews");
+    const rooms = [...joined.values()].filter((room) => requested.has(room.id));
+    return readRoomPreviews(rooms, event.req.signal);
+  });
+  async function readRoomPreviews(rooms: DirectoryRoom[], signal: AbortSignal) {
     const previews: Record<
       string,
       {
@@ -616,21 +777,15 @@ async function main() {
       }
     > = {};
     const operations = await activeHostRequests();
-    for (let offset = 0; offset < roomIds.length; offset += 8) {
+    for (let offset = 0; offset < rooms.length; offset += 8) {
+      signal.throwIfAborted();
       await Promise.all(
-        roomIds.slice(offset, offset + 8).map(async (roomId) => {
+        rooms.slice(offset, offset + 8).map(async (room) => {
+          const roomId = room.id;
           try {
-            const [{ message, unread }, membership] = await Promise.all([
-              readChatPreview(roomId),
-              human.getJoinedRoomMembers(roomId),
-            ]);
-            if (!message) return;
-            const peers = Object.entries(membership.joined)
-              .filter(([id]) => id !== human.getSafeUserId())
-              .map(
-                ([id, member]) =>
-                  byUserId.get(id)?.name ?? member.display_name ?? id,
-              );
+            const preview = await directoryIndex.preview(room);
+            if (!preview) return;
+            const { senderId, peers, ...summary } = preview;
             let attention: "working" | "approval" | undefined;
             for (const active of operations.filter(
               (op) => op.roomId === roomId,
@@ -653,18 +808,14 @@ async function main() {
                 attention = "working";
             }
             previews[roomId] = {
-              unread,
-              text: message.content.body
-                .replace(/\s+/gu, " ")
-                .trim()
-                .slice(0, 200),
-              timestamp: message.origin_server_ts,
-              eventId: message.event_id,
+              ...summary,
               sender:
-                message.sender === human.getSafeUserId()
+                senderId === human.getSafeUserId()
                   ? "你"
-                  : (byUserId.get(message.sender)?.name ?? message.sender),
-              peers,
+                  : (byUserId.get(senderId)?.name ?? senderId),
+              peers: peers.map(
+                ({ id, name }) => byUserId.get(id)?.name ?? name,
+              ),
               ...(attention ? { attention } : {}),
             };
           } catch {
@@ -674,7 +825,7 @@ async function main() {
       );
     }
     return previews;
-  });
+  }
 
   function roomRateLimit(error: unknown, pending: boolean) {
     if (!(error instanceof MatrixError) || !error.isRateLimitError())
@@ -811,23 +962,27 @@ async function main() {
 
   // Membership and room metadata must not depend on any historical execution.
   app.get("/api/room", async (event) => {
-    const roomId = await requireRoom(
+    const roomId = validRoomId(
       new URL(event.req.url).searchParams.get("roomId"),
     );
-    const [name, membership, creation] = await Promise.all([
-      roomName(roomId),
-      human.getJoinedRoomMembers(roomId),
-      human.getStateEvent(roomId, EventType.RoomCreate, ""),
-    ]);
-    const kind = creation["org.hutian.agents-chat.kind"];
+    // This endpoint also gates tool access. Always sync after arrival.
+    // Member, policy and limited deltas retire the previous audience.
+    return roomAudience(await syncedRoom(roomId, "room"));
+  });
+
+  async function roomAudience(room: DirectoryRoom) {
+    const roomId = room.id;
+    const membership = await directoryIndex
+      .membership(room)
+      .catch(roomAccessError);
+    if (!Object.hasOwn(membership.joined, human.getSafeUserId()))
+      reject(404, "房间不可访问。");
     return {
       room: {
         id: roomId,
-        name,
-        ...(typeof creation[parentRoomField] === "string"
-          ? { parentRoomId: creation[parentRoomField] }
-          : {}),
-        kind: kind === "direct" || kind === "channel" ? kind : "group",
+        name: room.name,
+        ...(room.parentRoomId ? { parentRoomId: room.parentRoomId } : {}),
+        kind: room.kind,
       },
       members: Object.entries(membership.joined).map(([id, member]) => ({
         id,
@@ -847,11 +1002,24 @@ async function main() {
         joined: agent.client.getSafeUserId() in membership.joined,
       })),
     };
-  });
+  }
 
+  // Only a previously authorized, still observed view can receive execution
+  // changes without a new Matrix read. The private version never leaves the API.
+  // A version belongs to one row, thread and page, and cannot renew itself.
+  const liveViews = new Map<
+    string,
+    {
+      room: DirectoryRoom;
+      thread: string | null;
+      page: WeakRef<object>;
+      profiles: typeof agents;
+      expires: number;
+    }
+  >();
   app.get("/api/state", async (event) => {
     const query = new URL(event.req.url).searchParams;
-    const roomId = await requireRoom(query.get("roomId"));
+    const roomId = validRoomId(query.get("roomId"));
     const cursor = query.get("cursor");
     if (cursor && cursor.length > 4000) reject(400, "历史位置无效。");
     const thread = query.get("thread");
@@ -861,6 +1029,7 @@ async function main() {
     if (at !== null && (!at.startsWith("$") || at.length > 500))
       reject(400, "消息位置无效。");
     async function readAnchor(id: string) {
+      await assertPlaintextRoom(human, roomId);
       const event = await human.fetchRoomEvent(roomId, id);
       if (
         event.event_id !== id ||
@@ -886,19 +1055,29 @@ async function main() {
         nextCursor: null,
       };
     }
-    const [page, name, membership] = await Promise.all([
-      at
-        ? readAnchor(at)
-        : thread
-          ? readThread(human, roomId, thread, 100, cursor ?? undefined)
-          : readHistory(human, {
-              roomId,
-              limit: 100,
-              ...(cursor ? { from: cursor } : {}),
-            }),
-      roomName(roomId),
-      human.getJoinedRoomMembers(roomId),
-    ]);
+    const live =
+      !at &&
+      !cursor &&
+      query.get("view") === "timeline" &&
+      query.get("observe") === "1";
+    const version = live ? query.get("version") : null;
+    const prior = version ? liveViews.get(version) : undefined;
+    const current =
+      prior &&
+      prior.thread === thread &&
+      prior.profiles === agents &&
+      prior.expires > Date.now() &&
+      prior.room.id === roomId
+        ? directoryIndex.observedTimeline(prior.room)
+        : undefined;
+    const room = current ?? (await syncedRoom(roomId, "timeline"));
+    const name = room.name;
+    const [page, membership] = await Promise.all([
+      at ? readAnchor(at) : directoryIndex.timeline(room, thread, cursor),
+      directoryIndex.membership(room),
+    ]).catch(roomAccessError);
+    if (!Object.hasOwn(membership.joined, human.getSafeUserId()))
+      reject(404, "房间不可访问。");
     const operations = await activeHostRequests();
     const members = Object.entries(membership.joined).map(([id, member]) => ({
       id,
@@ -1126,11 +1305,31 @@ async function main() {
       eventId: op.eventId,
       threadRootId: rootOf(op),
     });
+    let viewVersion: string | undefined;
+    const samePage = current && prior?.page.deref() === page;
+    if (live) {
+      if (current && !directoryIndex.observedRoom(roomId, current))
+        reject(409, "会话在读取期间已更新，请重新同步。");
+      if (samePage && version) viewVersion = version;
+      else {
+        viewVersion = randomUUID();
+        liveViews.set(viewVersion, {
+          room,
+          thread,
+          page: new WeakRef(page),
+          profiles: agents,
+          expires: current && prior ? prior.expires : Date.now() + 30000,
+        });
+        if (liveViews.size > 128)
+          liveViews.delete(liveViews.keys().next().value!);
+      }
+    }
     return {
       room: { id: roomId, name },
       members,
       agents: roomAgents,
-      messages,
+      ...(samePage ? { unchanged: true } : { messages }),
+      viewVersion,
       jobs: jobs.filter((job) => job !== null),
       nextCursor: page.events.length ? page.nextCursor : null,
       queue: pendingRows
@@ -1344,11 +1543,15 @@ async function main() {
 
   app.get("/api/message", async (event) => {
     const query = new URL(event.req.url).searchParams;
-    const roomId = await requireRoom(query.get("roomId"));
+    const roomId = validRoomId(query.get("roomId"));
     const eventId = query.get("eventId");
     if (!eventId || !eventId.startsWith("$") || eventId.length > 500)
       reject(400, "请选择原消息。");
-    const message = await human.fetchRoomEvent(roomId, eventId);
+    const room =
+      (query.get("submission") === "1"
+        ? submittedRoom(roomId, eventId)
+        : undefined) ?? (await syncedRoom(roomId, "message"));
+    const message = await readEvent(room, eventId);
     if (
       message.event_id !== eventId ||
       message.type !== EventType.RoomMessage ||
@@ -1389,7 +1592,7 @@ async function main() {
     ) {
       reject(400, "请输入 1 到 16000 个字符的消息。");
     }
-    const roomId = await requireRoom(body.roomId);
+    const roomId = validRoomId(body.roomId);
     if (
       body.mentionedAgentIds !== undefined &&
       (!Array.isArray(body.mentionedAgentIds) ||
@@ -1400,13 +1603,18 @@ async function main() {
     const mentioned = ((body.mentionedAgentIds ?? []) as string[]).map(
       configuredAgent,
     );
+    const sendingRoom = directoryIndex.observedRoom(roomId);
     if (mentioned.length) {
-      const membership = await human.getJoinedRoomMembers(roomId);
+      const membership = await human
+        .getJoinedRoomMembers(roomId)
+        .catch(roomAccessError);
+      if (!Object.hasOwn(membership.joined, human.getSafeUserId()))
+        reject(404, "房间不可访问。");
       if (
         mentioned.some((a) => !(a.client.getSafeUserId() in membership.joined))
       )
         reject(400, "点名成员已不在当前会话中。");
-    }
+    } else await requireJoinedRoom(roomId);
     if (
       body.replyTo !== undefined &&
       (typeof body.replyTo !== "string" ||
@@ -1422,6 +1630,11 @@ async function main() {
         body.threadRootId.length > 500)
     )
       reject(400, "讨论位置无效。");
+    if (
+      body.replyTo !== undefined ||
+      (Array.isArray(body.uploadIds) && body.uploadIds.length)
+    )
+      await assertPlaintextRoom(human, roomId).catch(roomAccessError);
     if (typeof body.replyTo === "string") {
       const target = await human
         .fetchRoomEvent(roomId, body.replyTo)
@@ -1455,6 +1668,7 @@ async function main() {
         uploadedChatFile(human, id),
       ),
     );
+    // sendMessage checks encryption immediately before the write.
     const sent = await sendMessage(human, {
       roomId,
       text: body.text,
@@ -1465,13 +1679,31 @@ async function main() {
         ? { threadRootId: body.threadRootId }
         : {}),
       ...(body.replyTo === undefined ? {} : { replyTo: body.replyTo }),
+    }).catch((error) => {
+      if (error instanceof Error && error.message === "CHAT_ENCRYPTED_ROOM")
+        roomAccessError(error);
+      throw error;
     });
+    if (
+      sendingRoom &&
+      mentioned.length &&
+      directoryIndex.observedTimeline(sendingRoom)
+    ) {
+      submitted.set(sent.event_id, {
+        room: sendingRoom,
+        recipients: mentioned,
+        expires: Date.now() + 10000,
+      });
+      if (submitted.size > 128)
+        submitted.delete(submitted.keys().next().value!);
+    }
     return { eventId: sent.event_id };
   });
 
   app.post("/api/agent", async (event) => {
-    const body = await readBody<{ context?: unknown }>(event);
-    const { roomId, eventId, agent, source } = await messageId(body);
+    const body = await readBody<{ context?: unknown; roomId?: unknown }>(event);
+    const room = await syncedRoom(body?.roomId, "dispatch");
+    const { roomId, eventId, agent, source } = await messageId(body, room);
     let context: HostContext | undefined;
     if (body && body.context !== undefined) {
       if (
@@ -1616,7 +1848,7 @@ async function main() {
       roomId,
       eventId,
       false,
-      await executionThread(human, roomId, source),
+      threadOf(source) ?? (room.kind === "channel" ? eventId : null),
       context,
     );
   });
@@ -1690,11 +1922,77 @@ async function main() {
     };
   });
 
-  // Observe only the original run's activity; no Matrix history polling per delta.
+  // Read-only observers can share verification of the original message
+  // within one synchronized room version. No message text, job state, tool
+  // grant or control operation is stored in this map.
+  const sources = new Map<
+    string,
+    {
+      room: DirectoryRoom;
+      roomId: string;
+      eventId: string;
+      agent: AgentProfile;
+      thread: string | null;
+      expires: number;
+    }
+  >();
+  async function observeSource(
+    query: Record<string, string>,
+    kind: "status" | "activity",
+    continuous = false,
+    submission = false,
+  ) {
+    const id = validRoomId(query.roomId);
+    const key = JSON.stringify([id, query.eventId, query.agentId]);
+    const previous = sources.get(key);
+    const live =
+      continuous &&
+      previous &&
+      previous.expires > Date.now() &&
+      agents.includes(previous.agent)
+        ? directoryIndex.observedTimeline(previous.room)
+        : undefined;
+    const room =
+      live ??
+      (submission && query.eventId && query.agentId
+        ? submittedRoom(id, query.eventId, query.agentId)
+        : undefined) ??
+      (await syncedRoom(
+        id,
+        kind === "status" && continuous ? "coordinator" : kind,
+      ));
+    if (live && previous) return { ...previous, room: live };
+    if (
+      previous?.room === room &&
+      previous.expires > Date.now() &&
+      agents.includes(previous.agent)
+    )
+      return previous;
+    const { roomId, eventId, agent, source } = await messageId(query, room);
+    const verified = {
+      room,
+      roomId,
+      eventId,
+      agent,
+      thread: threadOf(source) ?? null,
+      expires: Date.now() + 30000,
+    };
+    sources.delete(key);
+    sources.set(key, verified);
+    if (sources.size > 128) sources.delete(sources.keys().next().value!);
+    return verified;
+  }
+
+  // A cursor only selects a path to watch. The run must still match the
+  // live job after the wait, before any activity is returned.
+  const observed = new Map<
+    string,
+    { directory: string; cursor: string; expires: number }
+  >();
   app.get("/api/agent/activity-changes", async (event) => {
     const query = Object.fromEntries(new URL(event.req.url).searchParams);
-    const { roomId, eventId, agent } = await messageId(query);
     if (query.view === "rejected-tools") {
+      const { roomId, eventId, agent } = await messageId(query);
       const activity = await readHostActivity(agent.client, roomId, eventId);
       if (activity && activity.runId !== query.runId)
         reject(404, "原运行不可读取。");
@@ -1704,10 +2002,14 @@ async function main() {
           : null,
       };
     }
-    const job = await inspectHostRequest(agent.client, roomId, eventId);
-    if (!job || job.runId !== query.runId) reject(404, "原运行不可读取。");
-    const { directory } = jobLocation(agent.client, roomId, eventId);
-    const revision = async () => {
+    const key = JSON.stringify([
+      query.roomId,
+      query.eventId,
+      query.agentId,
+      query.runId,
+    ]);
+    const previous = observed.get(key);
+    const revision = async (directory: string) => {
       try {
         const file = await stat(resolve(directory, "activity.json"));
         const replay = await stat(
@@ -1718,8 +2020,15 @@ async function main() {
         return "";
       }
     };
-    let cursor = await revision();
-    if (cursor === query.cursor)
+    if (
+      previous &&
+      previous.cursor === query.cursor &&
+      previous.expires > Date.now() &&
+      (await revision(previous.directory)) === query.cursor
+    ) {
+      // Only wait for metadata on a known path. Validate access after the
+      // wait, before opening the activity, including on heartbeat responses.
+      const directory = previous.directory;
       await new Promise<void>((done) => {
         let watcher: ReturnType<typeof watch> | undefined;
         const finish = () => {
@@ -1742,18 +2051,45 @@ async function main() {
         } catch {
           finish();
         }
-        void revision().then((value) => {
-          if (value !== cursor) finish();
+        void revision(directory).then((value) => {
+          if (value !== query.cursor) finish();
         });
         if (event.req.signal.aborted) finish();
       });
-    cursor = await revision();
+    }
+    // Batch a burst of token updates before checking access. The first
+    // snapshot, independent approval checks and controls do not wait here.
+    event.req.signal.throwIfAborted();
+    if (previous && query.cursor && previous.cursor === query.cursor)
+      await delay(140, undefined, { signal: event.req.signal });
+    const source =
+      query.cursor !== undefined
+        ? await observeSource(query, "activity", true)
+        : await messageId(query);
+    const { roomId, eventId, agent } = source;
+    const job = await inspectHostRequest(agent.client, roomId, eventId);
+    if (!job || job.runId !== query.runId) reject(404, "原运行不可读取。");
+    const { directory } = jobLocation(agent.client, roomId, eventId);
+    const cursor = await revision(directory);
+    const activity = await readHostActivity(agent.client, roomId, eventId);
+    if (activity && activity.runId !== query.runId)
+      reject(404, "原运行不可读取。");
+    if ("expires" in source) {
+      if (!directoryIndex.observedTimeline(source.room)) {
+        const verified = await observeSource(query, "activity");
+        if (agent !== verified.agent)
+          reject(409, "成员身份已变更，请重新核对。");
+      }
+      observed.delete(key);
+      observed.set(key, { directory, cursor, expires: source.expires });
+      if (observed.size > 128) observed.delete(observed.keys().next().value!);
+    }
     return {
       cursor,
       agentId: agent.id,
       eventId,
       runId: job.runId,
-      activity: await readHostActivity(agent.client, roomId, eventId),
+      activity,
     };
   });
 
@@ -2004,12 +2340,16 @@ async function main() {
     }
   });
   app.get("/api/agent/status", async (event) => {
-    const query = new URL(event.req.url).searchParams;
-    const { roomId, eventId, agent, source } = await messageId({
-      roomId: query.get("roomId"),
-      eventId: query.get("eventId"),
-      agentId: query.get("agentId"),
-    });
+    const query = Object.fromEntries(new URL(event.req.url).searchParams);
+    // A tool admission gets a single fresh identity, run and audience.
+    // It cannot opt into the submission or observation fast paths.
+    const authorize = query.audience === "1";
+    const { room, roomId, eventId, agent, thread } = await observeSource(
+      query,
+      "status",
+      !authorize && query.observe === "1",
+      !authorize && query.submission === "1",
+    );
     const job = await inspectHostRequest(agent.client, roomId, eventId);
     const operations = (await activeHostRequests()).filter(
       (op) => op.agentId === agent.id && op.roomId === roomId,
@@ -2018,17 +2358,18 @@ async function main() {
     const threadRootId =
       operations.length && !active
         ? job
-          ? (job.threadRootId ?? threadOf(source) ?? null)
-          : await executionThread(human, roomId, source)
+          ? (job.threadRootId ?? thread)
+          : (thread ?? (room.kind === "channel" ? eventId : null))
         : null;
     const outcome = await hostOutcome(agent.client, roomId, eventId);
     const own =
       active?.roomId === roomId &&
       active.eventId === eventId &&
       active.agentId === agent.id;
-    const activity = own
-      ? await readHostActivity(agent.client, roomId, eventId)
-      : null;
+    const activity =
+      own || job?.replyEventId
+        ? await readHostActivity(agent.client, roomId, eventId)
+        : null;
     const item = (await queueEntries()).findLast(
       (q) =>
         q.roomId === roomId && q.eventId === eventId && q.agentId === agent.id,
@@ -2047,7 +2388,28 @@ async function main() {
         id: request.id,
         title: request.title,
       }));
+    // The coordinator may continue an existing observation. Recheck any
+    // change during a read before returning the receipt. Tools, dispatch,
+    // controls and other status readers do not opt into this path.
+    let verifiedRoom = room;
+    if (
+      (authorize || query.observe === "1" || query.submission === "1") &&
+      !directoryIndex.observedTimeline(room)
+    ) {
+      const verified = await observeSource(query, "status");
+      verifiedRoom = verified.room;
+      if (agent !== verified.agent) reject(409, "成员身份已变更，请重新核对。");
+    }
     return {
+      ...(authorize ? { audience: await roomAudience(verifiedRoom) } : {}),
+      agentUserId: agent.client.getSafeUserId(),
+      // An old or incomplete receipt cannot rule out asynchronous questions.
+      ...(job?.replyEventId &&
+      activity?.runId === job.runId &&
+      activity?.state === "completed" &&
+      Array.isArray(activity.interactions)
+        ? { hasInteractions: activity.interactions.length > 0 }
+        : {}),
       job: job
         ? {
             ...job,
@@ -2086,7 +2448,7 @@ async function main() {
   function pump() {
     if (pumping) return;
     pumping = true;
-    void pumpHostQueue()
+    void pumpHostQueue(agents)
       .catch(() => {})
       .finally(() => {
         pumping = false;
@@ -2114,6 +2476,7 @@ async function main() {
     process.once(signal, () => {
       if (closing) return;
       closing = true;
+      directoryIndex.close();
       changes.close();
       void server.close(true).then(() => process.exit(0));
     });
