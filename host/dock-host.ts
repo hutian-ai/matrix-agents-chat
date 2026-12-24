@@ -29,6 +29,7 @@ import {
 } from "../src/message.js";
 import { assertPlaintextRoom } from "../src/room.js";
 import { downloadChatFile, type ChatFile } from "./chat-files.js";
+import { attachmentHistory } from "./attachment-history.js";
 
 interface Job {
   /** For routing local change notifications only. Older jobs have no hint. */
@@ -789,6 +790,7 @@ export async function runHostRequest(args: {
           ? args.context.chatHistoryMode
           : undefined;
       let checkpoint = null;
+      let followupImage: Buffer | undefined;
       if (!returning && job.interactive) {
         if (args.context?.toolBridgeUrl && args.context?.toolBridgeToken) {
           const bridge = resolve(directory, "caller-tools.json");
@@ -880,6 +882,13 @@ export async function runHostRequest(args: {
               ),
             })),
           );
+          if (
+            historyMode === "direct" &&
+            args.context?.directHistory === "followup" &&
+            files.length === 1 &&
+            files[0]?.mediaType.startsWith("image/")
+          )
+            followupImage = Buffer.from(files[0].contentBase64, "base64");
           const manifest = resolve(directory, "input-files.json");
           await writeFile(manifest, JSON.stringify(files), {
             mode: 0o600,
@@ -911,7 +920,7 @@ export async function runHostRequest(args: {
           (historyMode === "direct" &&
             !!args.context?.sessionScopeVersion &&
             (!directHistory ||
-              (directHistory === "continuation" &&
+              ((directHistory === "continuation" || !!followupImage) &&
                 !referenceId &&
                 !args.context?.continuationReplyId)));
         const previousTurn = followsPromotion ? null : checkpoint;
@@ -1004,11 +1013,24 @@ export async function runHostRequest(args: {
           silentNoUpdate: job.silentNoUpdate,
         });
         if (historyMode && window) {
+          // A proved native resume already covers the previous input. Explicit
+          // replies and queue predecessors also take precedence over inference.
+          const relatedIds =
+            followupImage && includeRecent && !checkpoint
+              ? await attachmentHistory(
+                  followupImage,
+                  window.retained,
+                  source.sender,
+                  agent.getSafeUserId(),
+                  deferred,
+                )
+              : undefined;
           await writeFile(
             resolve(directory, "chat-sources.json"),
             JSON.stringify({
               mode: historyMode,
               directHistory,
+              relatedIds,
               hasAttachments:
                 directHistory &&
                 Array.isArray(attachments) &&

@@ -140,9 +140,15 @@ export function selectChatContext(plan, previous) {
       directHistory === "continuation" && !reference && !predecessor
         ? pending.at(-1)
         : undefined;
+    const related =
+      directHistory === "followup" && !reference && !predecessor
+        ? plan.relatedIds
+        : undefined;
     const linked = latest
       ? pending.filter((e) => e === latest || e.id === latest.replyTo)
-      : [];
+      : related?.length
+        ? pending.filter((e) => related.includes(e.id))
+        : [];
     // A message between an input and its reply might revoke the request.
     if (latest?.replyTo && pending.at(-2)?.id !== latest.replyTo) {
       review = true;
@@ -186,6 +192,9 @@ export function selectChatContext(plan, previous) {
   else if (directHistory === "followup") {
     hint =
       "\n核对图中对象是否与前文一致。若一致，结合当时的目的、操作和结果解释当前画面。区分此前回执与本次能确认的事实。";
+    if (!resume && selected.length && selected.at(-1)?.id !== events.at(-1)?.id)
+      hint +=
+        "所附问答之后还有其他发言。图中可见的事实直接回答，若需判断先前决定是否仍有效，用 read_chat_history（purpose=current）核对后续变化。";
     if (
       !reference &&
       !predecessor &&
