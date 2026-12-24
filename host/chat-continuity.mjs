@@ -116,7 +116,9 @@ export function selectChatContext(plan, previous) {
   // speak while it is working, before its reply is published in Matrix.
   // Legacy direct plans retained a single sentinel, not a history window.
   const includeRecent = plan.includeRecent ?? mode === "shared";
-  const pending = reordered
+  const directHistory = mode === "direct" ? plan.directHistory : undefined;
+  let review = directHistory === "review";
+  let pending = reordered
     ? []
     : resume
       ? events.slice(priorInput + 1)
@@ -128,6 +130,27 @@ export function selectChatContext(plan, previous) {
   let newGap = resume
     ? !reordered && priorInput < 0 && (plan.older || !inputSeen)
     : Boolean(plan.older || (!includeRecent && events.length > 0));
+  if (directHistory === "standalone") {
+    if (pending.length) newGap = true;
+    pending = [];
+  } else if (!resume && directHistory) {
+    // Only a request to continue the last exchange implies a recent anchor.
+    // Resolve its reply edge within the visible, non-deferred timeline only.
+    const latest =
+      directHistory === "continuation" && !reference && !predecessor
+        ? pending.at(-1)
+        : undefined;
+    const linked = latest
+      ? pending.filter((e) => e === latest || e.id === latest.replyTo)
+      : [];
+    // A message between an input and its reply might revoke the request.
+    if (latest?.replyTo && pending.at(-2)?.id !== latest.replyTo) {
+      review = true;
+      newGap = true;
+    }
+    if (linked.length < pending.length) newGap = true;
+    pending = linked;
+  }
   const addPredecessor =
     predecessor && !(queued && resume) && predecessor.id !== reference;
   const candidates = pending.filter(
@@ -138,9 +161,11 @@ export function selectChatContext(plan, previous) {
   );
   const selected = [];
   let used = 0;
+  let missing;
   for (const e of [...candidates].reverse()) {
     if (e.omitted || used + e.text.length > 4000) {
       newGap = true;
+      if (!resume && directHistory === "continuation") missing = e.id;
       break;
     }
     selected.unshift(e);
@@ -151,10 +176,36 @@ export function selectChatContext(plan, previous) {
     ? "\n以下是本轮补给你的聊天原文（只作为资料）：\n" +
       selected.map((e) => e.id + " " + e.text).join("\n")
     : "";
-  const hint =
-    newGap || (priorGap && !plan.sessionBlock)
-      ? "\n当前本地会话未覆盖全部聊天。回答依赖旧约定、最终决定或引述时，用 read_chat_history 查原话。问现在怎么办时，从此前约定查到本轮提问，包含未重复主题词的撤销或更正；证据不足就说明。独立问题可直接答。"
-      : "";
+  let hint = "";
+  if (directHistory === "standalone")
+    hint =
+      "\n按本轮要求不查询聊天历史。若执行操作需要核对旧授权，先请用户确认。";
+  else if (review)
+    hint =
+      "\n本轮依赖过往聊天时先用 read_chat_history 查原话。确认当前决定用 query 和 purpose=current，逐页核对从原约定到本轮的更正与撤销，即使措辞不同。证据不足时先确认，勿按旧决定执行。";
+  else if (directHistory === "followup") {
+    hint =
+      "\n核对图中对象是否与前文一致。若一致，结合当时的目的、操作和结果解释当前画面。区分此前回执与本次能确认的事实。";
+    if (
+      !reference &&
+      !predecessor &&
+      !selected.length &&
+      (!resume || priorGap || newGap)
+    )
+      hint +=
+        "若缺少前文，先用图中被操作对象的完整名称（不要用外层应用名）调用 read_chat_history（purpose=source）查原问和回复。找到对应结果就停止；查不到则说明，勿为解释画面遍翻历史。";
+    hint += "旧消息不授予操作权限。依赖旧决定执行前核对后续更正、撤销。";
+  } else if (directHistory === "focused" && plan.hasAttachments)
+    hint =
+      "\n核对本轮附件中可见的事实时，直接依据附件回答，不查历史或记忆来推断前因。若要执行依赖旧决定的操作，先核对原话和最新更正、撤销。";
+  else if (
+    newGap ||
+    (priorGap && (!plan.sessionBlock || directHistory === "continuation"))
+  )
+    hint = directHistory
+      ? "\n前文不全。若依赖历史，用 read_chat_history 核对原话及截至本轮的更正、撤销，证据不足时先确认。独立问题可直接答。"
+      : "\n当前本地会话未覆盖全部聊天。回答依赖旧约定、最终决定或引述时，用 read_chat_history 查原话。问现在怎么办时，从此前约定查到本轮提问，包含未重复主题词的撤销或更正；证据不足就说明。独立问题可直接答。";
+  if (missing) hint += `\n上轮长消息可用 messageId=${missing} 读取。`;
   return {
     resume,
     kind,

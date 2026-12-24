@@ -1270,6 +1270,7 @@ async function main() {
           insertedInto: inserted ? item.insertion?.targetEventId : undefined,
           queuePosition: item?.position,
           runId: job?.runId ?? null,
+          referenceIndexes: job?.referenceIndexes,
           instructionsVersion: job?.instructionsVersion ?? null,
           instructionsLabel: job?.instructionsLabel ?? null,
           instructionsSource: job?.instructionsSource ?? null,
@@ -1581,10 +1582,17 @@ async function main() {
       typeof message.content.body !== "string"
     )
       reject(404, "原消息不可读取。");
+    const files = message.content["org.hutian.agents-chat.attachments"];
     return {
       id: message.event_id,
       threadRootId: threadOf(message) ?? null,
       text: message.content.body,
+      hasAttachments: Array.isArray(files) && files.length > 0,
+      singleImage:
+        Array.isArray(files) &&
+        files.length === 1 &&
+        typeof files[0]?.mime === "string" &&
+        files[0].mime.startsWith("image/"),
       sender: message.sender,
       isOwn: message.sender === human.getSafeUserId(),
       agentId: byUserId.get(message.sender ?? "")?.id ?? null,
@@ -1741,6 +1749,7 @@ async function main() {
               "employmentMaterial",
               "sessionScopeVersion",
               "chatHistoryMode",
+              "directHistory",
               "nodeId",
               "provider",
               "model",
@@ -1863,6 +1872,18 @@ async function main() {
           !context.sessionScopeVersion)
       )
         reject(400, "会话历史配置无效。");
+      if (
+        context.directHistory !== undefined &&
+        (context.chatHistoryMode !== "direct" ||
+          ![
+            "standalone",
+            "focused",
+            "continuation",
+            "review",
+            "followup",
+          ].includes(context.directHistory))
+      )
+        reject(400, "私聊历史配置无效。");
       if (
         context.sessionScopeVersion !== undefined &&
         !/^[0-9a-f]{64}$/u.test(context.sessionScopeVersion)
