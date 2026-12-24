@@ -40,6 +40,10 @@ async function fixture(t) {
       join(host, "host-worker.ts"),
     ),
     copyFile(
+      new URL("../host/matrix-traffic.ts", import.meta.url),
+      join(host, "matrix-traffic.ts"),
+    ),
+    copyFile(
       new URL("./fixtures/queue-agents.mjs", import.meta.url),
       join(host, "agents.js"),
     ),
