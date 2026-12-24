@@ -6,6 +6,11 @@ services:
     container_name: matrix-team-chat-synapse
     user: "${SYNAPSE_RUN_AS:?请先准备 .local/synapse.env}"
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "32m"
+        max-file: "4"
     environment:
       SYNAPSE_SERVER_NAME: matrix-team-chat.localhost
       SYNAPSE_REPORT_STATS: "no"
