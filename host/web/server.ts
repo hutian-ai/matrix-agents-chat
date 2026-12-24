@@ -1738,6 +1738,7 @@ async function main() {
               "toolBridgeUrl",
               "toolBridgeToken",
               "material",
+              "employmentMaterial",
               "sessionScopeVersion",
               "chatHistoryMode",
               "nodeId",
@@ -1747,6 +1748,7 @@ async function main() {
               "connectionId",
               "instructions",
               "sessionInstructions",
+              "toolGuidance",
               "turnInstructions",
               "instructionsVersion",
               "instructionsLabel",
@@ -1821,10 +1823,11 @@ async function main() {
           typeof value !== "string" ||
           !value.trim() ||
           value.length >
-            (key === "material"
+            (key === "material" || key === "employmentMaterial"
               ? 48000
               : key === "instructions" ||
                   key === "sessionInstructions" ||
+                  key === "toolGuidance" ||
                   key === "turnInstructions"
                 ? 22000
                 : 200)
@@ -1833,8 +1836,12 @@ async function main() {
       if (
         (context.instructions?.length ?? 0) +
           (context.sessionInstructions?.length ?? 0) +
+          (context.toolGuidance?.length ?? 0) +
           (context.turnInstructions?.length ?? 0) >
-        22000
+          22000 ||
+        (context.material?.length ?? 0) +
+          (context.employmentMaterial?.length ?? 0) >
+          48000
       )
         reject(400, "执行上下文超出允许范围。");
       if (

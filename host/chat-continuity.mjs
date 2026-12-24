@@ -36,22 +36,41 @@ export async function confirmedChatPosition(jobs, pointer) {
   return null;
 }
 
-// Both spans refer to the full frozen prompt. Remove the later one first
-// so that either block can change without shifting the other's offsets.
+// All spans refer to the full frozen prompt. Apply edits from right to left
+// so no offset depends on the lengths or contents of the other replacements.
 export function selectChatPrompt(prompt, plan, session, selection) {
-  function omit(block, previousDigest) {
+  function omit(block, previousDigest, clear) {
     if (!block) return false;
     const end = block.start + block.length;
     const text = prompt.slice(block.start, end);
     if (
+      !Number.isSafeInteger(block.start) ||
+      block.start < 0 ||
+      end > prompt.length ||
       text.length !== block.length ||
       createHash("sha256").update(text).digest("hex") !== block.digest
     )
       throw new Error("instruction_block_mismatch");
-    if (!selection.resume || block.digest !== previousDigest) return false;
+    if (!selection.resume) return false;
+    if (block.digest !== previousDigest) {
+      if (clear && !block.length)
+        prompt = prompt.slice(0, block.start) + clear + prompt.slice(end);
+      return false;
+    }
+    if (!block.length) return false;
     prompt = prompt.slice(0, block.start) + prompt.slice(end);
     return true;
   }
+  const reuseEmployment = omit(
+    plan.employmentBlock,
+    session?.employmentDigest,
+    "\n\n本次未提供任职资料，不沿用旧任职或旧近况。",
+  );
+  const reuseToolGuidance = omit(
+    plan.toolBlock,
+    session?.toolDigest,
+    "\n\n此前工具用法说明已撤下，按当前工具定义和授权执行。",
+  );
   const reuseMember = omit(plan.memberBlock, session?.memberDigest);
   const reuseSession = omit(plan.sessionBlock, session?.sessionDigest);
   if (reuseSession && prompt.startsWith("\n\n")) {
@@ -59,7 +78,13 @@ export function selectChatPrompt(prompt, plan, session, selection) {
     const message = "\n\n消息：\n";
     prompt = prompt.slice(prompt.startsWith(message) ? message.length : 2);
   }
-  return { prompt: prompt + selection.text, reuseSession, reuseMember };
+  return {
+    prompt: prompt + selection.text,
+    reuseSession,
+    reuseMember,
+    reuseToolGuidance,
+    reuseEmployment,
+  };
 }
 
 // History is in Matrix order, ending immediately before the triggering event.

@@ -515,10 +515,17 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       // verifies the preceding reply on this timeline before allowing resume.
       const selected = selectChatPrompt(prompt, plan, sessionRecord, selection);
       prompt = selected.prompt;
+      const employmentBytes = selected.reuseEmployment
+        ? 0
+        : (plan.employmentBytes ?? 0);
       transfer = {
         kind: selection.kind,
         reuseSession: selected.reuseSession,
         reuseMember: selected.reuseMember,
+        reuseToolGuidance: selected.reuseToolGuidance,
+        reuseEmployment: selected.reuseEmployment,
+        toolBytes: selected.reuseToolGuidance ? 0 : (plan.toolBytes ?? 0),
+        employmentBytes,
         gap: selection.gap,
         ids: selection.ids,
         historyBytes: selection.bytes,
@@ -526,7 +533,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
         reference: plan.reference,
         previousRunId: sessionRecord?.attemptId ?? sessionRecord?.runId,
         historyReadMs: plan.historyReadMs,
-        materialBytes: plan.materialBytes,
+        materialBytes: (plan.materialBytes ?? 0) + employmentBytes,
       };
       await atomic(resolve(directory, "chat-transfer.json"), transfer);
     }
@@ -686,6 +693,8 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
                 eventId: plan.eventId,
                 gap: transfer?.gap,
                 memberDigest: plan.memberBlock?.digest,
+                toolDigest: plan.toolBlock?.digest,
+                employmentDigest: plan.employmentBlock?.digest,
                 sessionDigest: plan.sessionBlock?.digest,
               }
             : {}),
