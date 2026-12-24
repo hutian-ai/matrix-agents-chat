@@ -331,7 +331,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
     ["scope_changed", "caller_grant_scope_changed"],
   ]);
   let callerBridge;
-  async function callerRequest(body) {
+  async function callerRequest(body, readOnly = false) {
     const response = await fetch(callerBridge.url, {
       method: "POST",
       redirect: "error",
@@ -343,6 +343,18 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       body: JSON.stringify(body),
     });
     if (!response.ok) {
+      // The local context endpoint returns sanitized public errors. A failed
+      // response alone never confirms the outcome of a possible write.
+      if (body.action === "call" && readOnly) {
+        const failure = await response.json().catch(() => null);
+        if (
+          Number.isInteger(failure?.code) &&
+          typeof failure.message === "string" &&
+          failure.message.trim()
+        )
+          return { content: failure.message, isError: true };
+        throw new Error("caller_query_failed");
+      }
       if (body.action !== "describe")
         throw new Error("caller_tool_unconfirmed");
       const refusal =
@@ -810,30 +822,31 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
         });
       }
       if (call.kind === "toolCall") {
-        if (
-          !callerBridge ||
-          (prior &&
-            !input.tools?.definitions.some(
-              (tool) =>
-                tool.name === call.payload.name &&
-                tool.annotations?.readOnlyHint === true,
-            ))
-        )
+        const readOnly = input.tools?.definitions.some(
+          (tool) =>
+            tool.name === call.payload.name &&
+            tool.annotations?.readOnlyHint === true,
+        );
+        if (!callerBridge || (prior && !readOnly))
           throw new Error("caller_tool_unavailable");
         const started = performance.now();
         let succeeded = false,
           bytes = 0;
         try {
-          const result = await callerRequest({
-            action: "call",
-            ...call.payload,
-          });
+          const result = await callerRequest(
+            { action: "call", ...call.payload },
+            readOnly,
+          );
           succeeded = result.isError !== true;
           bytes = Buffer.byteLength(JSON.stringify(result.content ?? null));
           return result;
-        } catch {
+        } catch (error) {
           return {
-            content: "工具结果尚未确认，请核对原操作，不要另建写入请求重试。",
+            content: readOnly
+              ? error?.name === "TimeoutError"
+                ? "查询超时，请稍后重试。"
+                : "未能获取查询结果，请检查工具连接后重试。"
+              : "工具执行结果尚未确认，请先核对原操作，避免重复提交。",
             isError: true,
           };
         } finally {
