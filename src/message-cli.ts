@@ -107,7 +107,7 @@ async function send(args: {
 function terminalText(value: string) {
   return stripVTControlCharacters(value)
     .replace(/\r\n?/g, "\n")
-    .replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g, "");
+    .replace(/(?![\t\n])\p{Cc}/gu, "");
 }
 
 function printHistory(result: Awaited<ReturnType<typeof readHistory>>) {

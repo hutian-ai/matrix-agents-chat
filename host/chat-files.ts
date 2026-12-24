@@ -19,7 +19,7 @@ export async function uploadChatFile(
   if (
     !value.name ||
     value.name.length > 180 ||
-    /[\/\\\r\n\0]/.test(value.name) ||
+    /[/\\\r\n\0]/.test(value.name) ||
     !value.mime ||
     value.mime.length > 120 ||
     value.contentBase64.length > 14 * 1024 * 1024
@@ -59,9 +59,9 @@ export async function uploadedChatFile(
   const file = JSON.parse(
     await readFile(resolve(directory, `${id}.json`), "utf8"),
   );
-  if (file.uploadedBy !== client.getSafeUserId())
+  const { uploadedBy, ...result } = file;
+  if (uploadedBy !== client.getSafeUserId())
     throw new Error("upload_owner_mismatch");
-  const { uploadedBy: _, ...result } = file;
   return result;
 }
 export async function downloadChatFile(client: MatrixClient, file: ChatFile) {
