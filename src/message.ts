@@ -184,6 +184,72 @@ export async function readHistoryThrough(
   }
 }
 
+// Use the executing identity's own Matrix response for both admission
+// and the initial history page. Only the immutable creation event is used
+// from context state. Current encryption and membership are independent.
+async function dispatchPage(
+  client: MatrixClient,
+  room: string,
+  anchor: string,
+  limit: number,
+  creation = false,
+) {
+  return client.http.authedRequest<{
+    event?: ContextMessage;
+    events_before?: ContextMessage[];
+    start?: string;
+    state?: Pick<IEvent, "type" | "state_key" | "content">[];
+  }>(
+    Method.Get,
+    `/rooms/${encodeURIComponent(room)}/context/${encodeURIComponent(anchor)}`,
+    {
+      limit: String(limit),
+      filter: JSON.stringify({
+        types: creation
+          ? [EventType.RoomMessage, EventType.RoomCreate]
+          : [EventType.RoomMessage],
+        lazy_load_members: true,
+      }),
+    },
+  );
+}
+
+export async function readDispatchContext(
+  client: MatrixClient,
+  room: string,
+  anchor: string,
+) {
+  const page = await dispatchPage(client, room, anchor, 8, true);
+  const source = page.event;
+  if (!source || source.event_id !== anchor)
+    throw new Error("CHAT_INVALID_CONTEXT");
+  const creation = page.state?.find(
+    (e) => e.type === EventType.RoomCreate && e.state_key === "",
+  )?.content;
+  const root =
+    threadOf(source) ??
+    (creation
+      ? creation["org.hutian.agents-chat.kind"] === "channel"
+        ? anchor
+        : null
+      : await executionThread(client, room, source));
+  const fetchedAt = performance.now();
+  return {
+    source,
+    root,
+    history: (previous: Checkpoint | null, includeRecent: boolean) =>
+      dispatchHistory(
+        client,
+        room,
+        anchor,
+        root,
+        previous,
+        includeRecent,
+        performance.now() - fetchedAt < 5000 ? page : undefined,
+      ),
+  };
+}
+type Checkpoint = { eventId: string; replyEventId: string };
 /** Prove ordering against the triggering event; a late queue item must never
  * inherit a native turn from its future. Only a bounded tail is frozen.
  */
@@ -192,26 +258,34 @@ export async function readDispatchHistory(
   room: string,
   anchor: string,
   root: string | null,
-  previous: { eventId: string; replyEventId: string } | null,
+  previous: Checkpoint | null,
   includeRecent: boolean,
+) {
+  return dispatchHistory(client, room, anchor, root, previous, includeRecent);
+}
+
+async function dispatchHistory(
+  client: MatrixClient,
+  room: string,
+  anchor: string,
+  root: string | null,
+  previous: Checkpoint | null,
+  includeRecent: boolean,
+  first?: Awaited<ReturnType<typeof dispatchPage>>,
 ) {
   const retained: ContextMessage[] = [];
   const limit = previous || includeRecent ? 29 : 1;
   let verifiedInput: string | undefined, verifiedReply: string | undefined;
   let older = false;
   if (anchor === root) return { retained, older, verifiedInput, verifiedReply };
-  const window = await client.http.authedRequest<{
-    event?: ContextMessage;
-    events_before?: ContextMessage[];
-    start?: string;
-  }>(
-    Method.Get,
-    `/rooms/${encodeURIComponent(room)}/context/${encodeURIComponent(anchor)}`,
-    {
-      limit: previous ? "8" : includeRecent ? "60" : "2",
-      filter: JSON.stringify({ types: [EventType.RoomMessage] }),
-    },
-  );
+  const window =
+    first ??
+    (await dispatchPage(
+      client,
+      room,
+      anchor,
+      previous ? 8 : includeRecent ? 60 : 2,
+    ));
   const original = window.event;
   if (
     !original ||
