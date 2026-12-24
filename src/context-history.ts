@@ -17,6 +17,59 @@ type HistoryEvent = Pick<
   IEvent,
   "event_id" | "type" | "content" | "sender" | "origin_server_ts"
 >;
+
+// Only a plain, segmented topic can match a spelling variant. Quoted text,
+// identifiers and literal-only SDK requests keep their exact search semantics.
+function topicSpelling(query: string, terms: string[]) {
+  if (
+    terms.length < 2 ||
+    terms.join(" ") !== query.replace(/[ \t]+/gu, " ") ||
+    !terms.every((word) => /^[\p{L}\p{N}]+$/u.test(word))
+  )
+    return;
+  // Search the original string so returned offsets also work for messageId.
+  return new RegExp(
+    `(?<![a-z0-9])${terms.join("[ \\t_‐‑–—-]+")}(?![a-z0-9])`,
+    "u",
+  );
+}
+
+// Prefer a real reply over an arbitrary neighbour. Only resolve edges inside
+// the already visible discussion, never fetch another event by a quoted ID.
+function sourceContext(
+  events: HistoryEvent[],
+  hits: boolean[],
+  exclude?: string,
+) {
+  const ids = new Map(events.map((e, i) => [e.event_id, i]));
+  const pairs = new Map<number, number>();
+  for (const [i, event] of events.entries()) {
+    const relation = event.content["m.relates_to"];
+    const target = relation?.["m.in_reply_to"]?.event_id;
+    if (!target || relation?.is_falling_back || event.event_id === exclude)
+      continue;
+    const parent = ids.get(target);
+    if (parent === undefined || parent <= i) continue;
+    pairs.set(i, parent);
+    if (!pairs.has(parent)) pairs.set(parent, i);
+  }
+  const context = new Set<number>();
+  let exchanges = 0;
+  for (const [i, hit] of hits.entries()) {
+    if (!hit) continue;
+    const other = pairs.get(i);
+    if (other !== undefined && context.has(i) && context.has(other)) continue;
+    if (++exchanges > 2) break;
+    context.add(i);
+    if (other !== undefined) context.add(other);
+    else {
+      context.add(i - 1);
+      context.add(i + 1);
+    }
+  }
+  return context;
+}
+
 function historyCursor(scope: Buffer, value: object) {
   const token = Buffer.from(JSON.stringify(value)).toString("base64url");
   return signature(scope, token) + "." + token;
@@ -182,6 +235,7 @@ export async function readContextPage(
           ),
         ]
       : [];
+  const spelling = query && topicSpelling(query, terms);
   const matchAt = (e: HistoryEvent) => {
     if (
       (options.messageId && e.event_id !== options.messageId) ||
@@ -195,6 +249,12 @@ export async function readContextPage(
     const at = body.indexOf(query);
     if (at >= 0) return { rank: 3, at };
     if (terms.length < 2) return null;
+    // An adjacent name on the latest page beats an older spelling. Still
+    // flag it as a candidate rather than claiming a literal quotation.
+    if (spelling) {
+      const variant = body.search(spelling);
+      if (variant >= 0) return { rank: 3, at: variant, variant: true };
+    }
     const offsets = terms.map((t) => body.indexOf(t)).filter((i) => i >= 0);
     if (!offsets.length) return null;
     return {
@@ -235,19 +295,32 @@ export async function readContextPage(
   }
   const { inRoom, matches, rank, next } = best;
   const hits = matches.map((hit) => hit?.rank === rank);
+  const context =
+    query &&
+    !options.messageId &&
+    options.since === undefined &&
+    options.until === undefined &&
+    options.purpose === "source" &&
+    rank === 3
+      ? sourceContext(inRoom, hits, namedSource ? undefined : anchor)
+      : undefined;
   const messages = inRoom
     .flatMap((e, i) => {
       if (
-        !(hits[i] || hits[i + 1] || hits[i - 1]) ||
+        (!hits[i] &&
+          !(context ? context.has(i) : hits[i + 1] || hits[i - 1])) ||
         (query && !namedSource && e.event_id === anchor)
       )
         return [];
       const hit = matches[i]?.at ?? -1;
+      // Retain every older hit as a short lead, expandable by messageId.
+      const brief = context && !context.has(i);
       const start =
         options.messageId === e.event_id
           ? (options.offset ?? 0)
-          : Math.max(0, hit - 100);
-      const end = start + (options.messageId === e.event_id ? 5000 : 600);
+          : Math.max(0, hit - (brief ? 40 : 100));
+      const end =
+        start + (options.messageId === e.event_id ? 5000 : brief ? 160 : 600);
       return {
         id: e.event_id,
         author: e.sender,
@@ -280,7 +353,12 @@ export async function readContextPage(
     pagesRead,
     ...(query && rank
       ? {
-          match: rank === 3 ? "phrase" : rank === 2 ? "all" : "any",
+          match:
+            rank === 3 && !matches.some((m) => m?.variant)
+              ? "phrase"
+              : rank >= 2
+                ? "all"
+                : "any",
           matchIds: inRoom
             .filter((_, i) => hits[i])
             .map((e) => e.event_id)
