@@ -1259,7 +1259,7 @@ async function main() {
       [...requests.values()].map(async ({ agent, eventId }) => {
         const job = await inspectHostRequest(agent.client, roomId, eventId);
         const outcome = await hostOutcome(agent.client, roomId, eventId);
-        const running = operations.some(
+        const running = operations.find(
           (op) =>
             op.agentId === agent.id &&
             op.roomId === roomId &&
@@ -1284,6 +1284,9 @@ async function main() {
         return {
           agentId: agent.id,
           eventId,
+          ...((job?.voiceCall || item?.voiceCall || running?.voiceCall) && {
+            voiceCall: true,
+          }),
           insertedInto: inserted ? item.insertion?.targetEventId : undefined,
           queuePosition: item?.position,
           runId: job?.runId ?? null,
@@ -1299,7 +1302,13 @@ async function main() {
           config: job?.config ?? null,
           state: inserted
             ? "inserted"
-            : observedState(job, outcome, removed, Boolean(pending), running),
+            : observedState(
+                job,
+                outcome,
+                removed,
+                Boolean(pending),
+                Boolean(running),
+              ),
           replyEventId: job?.replyEventId ?? null,
           hasReceipt: job?.hasReceipt ?? false,
           notSubmitted: job?.notSubmitted ?? false,
@@ -1336,7 +1345,8 @@ async function main() {
             q.agentId === op.agentId,
         ),
     );
-    const active = activeOperations[0];
+    const active =
+      activeOperations.find((op) => !op.voiceCall) ?? activeOperations[0];
     const legacy = !thread && !active && (await legacyHostRequest());
     const displayedActive =
       active || (legacy && legacy.roomId !== roomId ? legacy : null);
@@ -1345,6 +1355,7 @@ async function main() {
       roomId: op.roomId,
       eventId: op.eventId,
       threadRootId: rootOf(op),
+      ...(op.voiceCall && { voiceCall: op.voiceCall }),
     });
     let viewVersion: string | undefined;
     const samePage = current && prior?.page.deref() === page;
@@ -1383,6 +1394,7 @@ async function main() {
           id: q.id,
           eventId: q.eventId,
           threadRootId: rootOf(q),
+          ...(q.voiceCall && { voiceCall: q.voiceCall }),
           agentId: q.agentId,
           state:
             checking.has(q.id) || q.state === "inserting" ? "queued" : q.state,
@@ -1811,6 +1823,7 @@ async function main() {
               "deliveryFile",
               "originalDelivery",
               "interactive",
+              "voiceCall",
             ].includes(key),
         )
       )
@@ -1861,6 +1874,23 @@ async function main() {
       )
         reject(400, "交互设置无效。");
       if (
+        context.voiceCall !== undefined &&
+        (context.voiceCall !== true ||
+          room.kind !== "direct" ||
+          room.parentRoomId ||
+          threadOf(source) ||
+          source.content?.["org.hutian.agents-chat.attachments"] !==
+            undefined ||
+          context.interactive !== true ||
+          context.chatHistoryMode !== "direct" ||
+          context.executionMode === "text" ||
+          context.deliveryKeyHash !== undefined ||
+          context.deliveryFile !== undefined ||
+          context.originalDelivery !== undefined ||
+          context.silentNoUpdate !== undefined)
+      )
+        reject(400, "语音通话仅支持主私聊的交互文本消息。");
+      if (
         context.executionMode !== undefined &&
         !["text", "task"].includes(context.executionMode)
       )
@@ -1878,6 +1908,7 @@ async function main() {
             "timeoutMs",
             "silentNoUpdate",
             "interactive",
+            "voiceCall",
             "config",
             "originalDelivery",
           ].includes(key),
@@ -2000,6 +2031,7 @@ async function main() {
       eventId,
       true,
       job.threadRootId ?? threadOf(source) ?? null,
+      job.voiceCall ? { voiceCall: true } : undefined,
     );
   });
   app.post("/api/agent/activity-history", async (event) => {
@@ -2586,7 +2618,9 @@ async function main() {
         Boolean(active) ||
         operations.some(
           (op) =>
-            op.threadRootId === undefined || op.threadRootId === threadRootId,
+            ((!job && !item) ||
+              op.voiceCall === (job?.voiceCall ?? item?.voiceCall)) &&
+            (op.threadRootId === undefined || op.threadRootId === threadRootId),
         ),
       checkedAt: outcome?.checkedAt ?? null,
       error: outcome?.error ?? null,

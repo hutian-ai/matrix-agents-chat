@@ -40,6 +40,8 @@ interface Operation {
   roomId: string;
   /** Absent on operations written before discussion-scoped queues. */
   threadRootId?: string | null;
+  /** Retained after context is discarded, including on predecessor links. */
+  voiceCall?: true;
   eventId: string;
   resumeOnly: boolean;
   queueId?: string;
@@ -163,13 +165,15 @@ export async function queuedHostRequests() {
       q.state === "queued" || q.state === "paused" || q.state === "inserting",
   );
 }
-function sameConversation(
-  a: Pick<Operation, "agentId" | "roomId" | "threadRootId">,
-  b: Pick<Operation, "agentId" | "roomId" | "threadRootId">,
-) {
+type Conversation = Pick<
+  Operation,
+  "agentId" | "roomId" | "threadRootId" | "voiceCall"
+>;
+function sameConversation(a: Conversation, b: Conversation) {
   return (
     a.agentId === b.agentId &&
     a.roomId === b.roomId &&
+    a.voiceCall === b.voiceCall &&
     (a.threadRootId ?? null) === (b.threadRootId ?? null)
   );
 }
@@ -181,6 +185,7 @@ function predecessorOf(prior: Operation): Operation {
     userId: prior.userId,
     deviceId: prior.deviceId,
     roomId: prior.roomId,
+    ...(prior.voiceCall && { voiceCall: prior.voiceCall }),
     ...(prior.threadRootId !== undefined
       ? { threadRootId: prior.threadRootId }
       : {}),
@@ -481,6 +486,7 @@ async function recoverAdmission(
     job.scope !== scope ||
     job.runId !== runId ||
     job.roomId !== item.roomId ||
+    job.voiceCall !== item.voiceCall ||
     job.agentDeviceId !== agent.getDeviceId() ||
     job.interactive !== true ||
     job.deliveryError ||
@@ -558,10 +564,17 @@ async function discardAdmission(item: Queued) {
   const admission = item.admission;
   if (!admission || !/^[a-f0-9]{64}$/.test(admission.scope)) return;
   const folder = resolve(root, ".local/agent-host", admission.scope);
-  const job = await readJson<{ scope: string; runId: string }>(
-    resolve(folder, "job.json"),
-  );
-  if (job?.scope !== admission.scope || job.runId !== admission.runId) return;
+  const job = await readJson<{
+    scope: string;
+    runId: string;
+    voiceCall?: true;
+  }>(resolve(folder, "job.json"));
+  if (
+    job?.scope !== admission.scope ||
+    job.runId !== admission.runId ||
+    job.voiceCall !== item.voiceCall
+  )
+    return;
   const waiting = resolve(folder, "waiting-admission.json");
   const saved = await readJson<{ runId: string }>(waiting);
   if (saved && saved.runId !== job.runId) return;
@@ -634,6 +647,7 @@ function ready(item: Queued, entries: Queued[], running: Operation[]) {
         sameConversation(op, item) ||
         (op.agentId === item.agentId &&
           op.roomId === item.roomId &&
+          op.voiceCall === item.voiceCall &&
           (op.threadRootId === undefined || item.threadRootId === undefined)),
     )
   );
@@ -762,6 +776,7 @@ export async function pumpHostQueue(registered?: readonly AgentProfile[]) {
         id: randomUUID(),
         agentId: item.agentId,
         roomId: item.roomId,
+        ...(item.voiceCall && { voiceCall: item.voiceCall }),
         ...(item.threadRootId !== undefined
           ? { threadRootId: item.threadRootId }
           : {}),
@@ -800,14 +815,17 @@ function sessionDirectory({
   agentId,
   roomId,
   threadRootId,
-}: Pick<Operation, "agentId" | "roomId" | "threadRootId">) {
-  const key = createHash("sha256")
-    .update(
-      JSON.stringify(
-        threadRootId ? [agentId, roomId, threadRootId] : [agentId, roomId],
-      ),
-    )
-    .digest("hex");
+  voiceCall,
+}: Conversation) {
+  // Keep existing root and discussion lock names. An object can't collide
+  // with a discussion's Matrix event id.
+  const scope = [
+    agentId,
+    roomId,
+    ...(threadRootId ? [threadRootId] : []),
+    ...(voiceCall ? [{ voiceCall }] : []),
+  ];
+  const key = createHash("sha256").update(JSON.stringify(scope)).digest("hex");
   return resolve(execution, key);
 }
 
@@ -889,12 +907,21 @@ export async function launchHostRequest(
     userId: agent.client.getSafeUserId(),
     deviceId: agent.client.getDeviceId(),
     ...(threadRootId !== undefined ? { threadRootId } : {}),
+    ...(context?.voiceCall && { voiceCall: context.voiceCall }),
   };
   const sameMember = (op: Operation) =>
     op.agentId === scope.agentId &&
     op.roomId === roomId &&
+    op.voiceCall === scope.voiceCall &&
     op.userId === scope.userId &&
     op.deviceId === scope.deviceId;
+  // A retry cannot reclassify an event to bypass its original queue.
+  const registered = (op: Operation) => {
+    if (!sameRequest(op, agent.id, roomId, eventId)) return false;
+    if (op.voiceCall !== scope.voiceCall)
+      throw new HostRequestError("这条消息已按其他会话方式受理，未重新派发。");
+    return true;
+  };
   const legacyRoots = new Map<string, string | null | undefined>();
   let release: (() => Promise<void>) | undefined;
   try {
@@ -902,13 +929,10 @@ export async function launchHostRequest(
     for (;;) {
       release = await lockQueue();
       const operations = await activeHostRequests();
-      if (operations.some((op) => sameRequest(op, agent.id, roomId, eventId)))
-        return;
+      if (operations.some(registered)) return;
       const entries = await queueEntries();
       lastCreatedAt = entries.length ? positionOf(entries.at(-1)!) : 0;
-      const existing = entries.findLast((q) =>
-        sameRequest(q, agent.id, roomId, eventId),
-      );
+      const existing = entries.findLast(registered);
       if (existing && (!resumeOnly || existing.state !== "dispatched")) return;
       pending = entries.filter(
         (q) =>
@@ -1111,7 +1135,11 @@ export const main = defineCommand({
       operation = await readJson<Operation>(
         resolve(directory, `${args.operation}.json`),
       );
-      if (!operation || operation.id !== args.operation)
+      if (
+        !operation ||
+        operation.id !== args.operation ||
+        operation.voiceCall !== operation.context?.voiceCall
+      )
         throw new HostRequestError("宿主操作记录不完整，未派发。");
       agent = (await loadAgentProfiles(operation.agentId)).find(
         (profile) => profile.id === operation!.agentId,
@@ -1136,6 +1164,7 @@ export const main = defineCommand({
           if (
             !row ||
             row.queueRevision !== operation.queueRevision ||
+            row.voiceCall !== operation.voiceCall ||
             !sameRequest(
               row,
               operation.agentId,

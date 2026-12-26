@@ -6,7 +6,7 @@ function digest(parts: unknown[]) {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
-// Called under the worker's agent/room/thread lock. Model, effort and persona
+// Called under the worker's agent/room/thread/voice lock. Model, effort and persona
 // can change without starting a new session. All other settings stay isolated by default.
 export function chatSessionKey(
   owner: Owner,
@@ -14,6 +14,7 @@ export function chatSessionKey(
     agentId: string;
     roomId: string;
     threadRootId: string | undefined;
+    voiceCall?: true;
     sessionScopeVersion: string;
     config: Record<string, string> | undefined;
   },
@@ -28,6 +29,9 @@ export function chatSessionKey(
   ];
   const policy = { ...config };
   delete policy.effort;
-  const scope = { sessionScopeVersion };
+  const scope = {
+    sessionScopeVersion,
+    ...(chat.voiceCall && { voiceCall: true }),
+  };
   return digest([...identity, "chat-v2", scope, policy]);
 }

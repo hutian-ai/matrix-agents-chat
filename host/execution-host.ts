@@ -51,6 +51,7 @@ interface Job {
   runId: string;
   agentDeviceId: string;
   threadRootId?: string | null;
+  voiceCall?: true;
   replyEventId?: string;
   referenceIndexes?: number[];
   deliveryError?: string;
@@ -274,6 +275,8 @@ export interface HostContext {
   instructionsSource?: string;
   runtimeLabel?: string;
   interactive?: boolean;
+  /** Private voice conversation, sharing the Matrix timeline but not the task session. */
+  voiceCall?: true;
   /** Assigned by the host queue after confirmed delivery; never accepted over HTTP. */
   continuationReplyId?: string;
   queueOrder?: { laterPredecessor?: string; deferred: string[] };
@@ -578,6 +581,7 @@ export async function inspectHostRequest(
     hasReceipt: await exists(`${directory}/execution-receipt.json`),
     ...(prepared && job.deliveryKeyHash ? { awaitingDelivery: true } : {}),
     interactive: job.interactive === true,
+    ...(job.voiceCall && { voiceCall: job.voiceCall }),
     threadRootId: job.threadRootId,
   };
 }
@@ -729,6 +733,19 @@ export async function runHostRequest(args: {
       )
         throw new HostRequestError("原消息讨论与排队记录不一致，未派发。");
       job.threadRootId = threadRootId ?? null;
+      if (args.context?.voiceCall) {
+        if (
+          threadRootId ||
+          !args.context.interactive ||
+          !args.context.toolBridgeToken ||
+          args.context.chatHistoryMode !== "direct" ||
+          !args.context.sessionScopeVersion
+        )
+          throw new HostRequestError("语音通话需要主私聊的交互会话。");
+        job.voiceCall = true;
+      }
+    } else if (!args.status && job.voiceCall !== args.context?.voiceCall) {
+      throw new HostRequestError("原消息的语音通话状态与请求不一致，未派发。");
     }
     if ((args.status || args.resumeOnly) && !returning) {
       failure = "这条消息尚无 设备运行记录，未创建或派发任务。";
@@ -858,6 +875,7 @@ export async function runHostRequest(args: {
             agentId: agent.getSafeUserId(),
             roomId,
             threadRootId,
+            ...(job.voiceCall && { voiceCall: job.voiceCall }),
             sessionScopeVersion: args.context.sessionScopeVersion,
             config: job.config,
           });
