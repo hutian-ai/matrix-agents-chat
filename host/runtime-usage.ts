@@ -70,6 +70,124 @@ function reported(value: unknown, partial = false, recovered = false) {
   };
 }
 
+async function validReceipt(
+  job: Record<string, unknown>,
+  folder: string,
+  attemptId: string,
+) {
+  // Historical jobs predate Agent-Net and retain their original receipt.
+  const receipt = await stored(
+    folder,
+    job.networkId ? "execution-receipt.json" : "dock-receipt.json",
+  );
+  if (
+    receipt?.version !== 1 ||
+    (job.networkId && receipt.clientId !== job.networkId) ||
+    !receipt.nodeId ||
+    (job.nodeId && receipt.nodeId !== job.nodeId) ||
+    receipt.runId !== attemptId ||
+    !object(receipt.input) ||
+    receipt.input.runId !== attemptId ||
+    receipt.input.provider !== job.provider ||
+    receipt.input.model !== job.model
+  )
+    return;
+  return true;
+}
+
+type Subtotal = ReturnType<typeof reported>;
+
+// Only confirmed continuations of this logical job count. Never walk all of
+// attempts/ or use a thread total, which could contain unrelated earlier work.
+async function withInterruptedUsage(
+  directory: string,
+  job: Record<string, unknown>,
+  attempt: Awaited<ReturnType<typeof currentAttempt>>,
+  usage: Subtotal,
+) {
+  const seen = new Set([attempt.runId]);
+  let child = attempt.runId;
+  let folder = attempt.folder;
+  let total = usage;
+  while (child !== job.runId) {
+    const point = await stored(folder, "source.json");
+    const parent = point?.runId;
+    if (
+      !point ||
+      typeof parent !== "string" ||
+      !/^[a-f0-9-]{36}$/u.test(parent) ||
+      seen.has(parent) ||
+      (child === attempt.runId && parent !== attempt.link?.previous) ||
+      point.provider !== "codex" ||
+      !point.nodeId ||
+      point.nodeId !== job.nodeId ||
+      (job.networkId && point.clientId !== job.networkId) ||
+      !point.nativeId ||
+      !point.key
+    )
+      throw new Error("receipt_identity_conflict");
+    seen.add(parent);
+    const priorFolder =
+      parent === job.runId ? directory : resolve(directory, "attempts", parent);
+    const [prior, snapshot, valid] = await Promise.all([
+      stored(priorFolder, "checkpoint.json"),
+      stored(priorFolder, "interrupted.stdout.json"),
+      validReceipt(job, priorFolder, parent),
+    ]);
+    const result = snapshot?.result;
+    if (
+      !valid ||
+      !prior ||
+      ![
+        "runId",
+        "provider",
+        "clientId",
+        "nodeId",
+        "daemonId",
+        "nativeId",
+        "key",
+        "logicalKey",
+      ].every((k) => prior[k] === point[k]) ||
+      snapshot?.state !== "cancelled" ||
+      snapshot.runId !== parent ||
+      snapshot.provider !== "codex" ||
+      (snapshot.nodeId !== undefined && snapshot.nodeId !== job.nodeId) ||
+      !object(result) ||
+      result.runId !== parent ||
+      result.state !== "cancelled" ||
+      result.threadId !== point.nativeId ||
+      !result.turnId
+    )
+      throw new Error("receipt_identity_conflict");
+    const part = reported(result.usage, true) ?? reported(snapshot.usage, true);
+    if (!total || !part) {
+      const known = part ?? total;
+      total = known ? { ...known, partial: true } : undefined;
+    } else {
+      const input = total.input + part.input;
+      const output = total.output + part.output;
+      if (!Number.isSafeInteger(input + output))
+        throw new Error("invalid_usage_record");
+      total = {
+        input,
+        output,
+        partial: true,
+        ...(total.cacheRead !== undefined &&
+          part.cacheRead !== undefined && {
+            cacheRead: total.cacheRead + part.cacheRead,
+          }),
+        ...(total.cacheWrite !== undefined &&
+          part.cacheWrite !== undefined && {
+            cacheWrite: total.cacheWrite + part.cacheWrite,
+          }),
+      };
+    }
+    folder = priorFolder;
+    child = parent;
+  }
+  return total;
+}
+
 // This is an offline projection of executions admitted by the local host.
 // Neither room contents nor device status are fetched to reconstruct usage.
 async function usageFor(row: UsageRequest, agent: AgentProfile) {
@@ -173,26 +291,12 @@ async function usageFor(row: UsageRequest, agent: AgentProfile) {
     )
       usage = reported(extra.usage, false, true);
   }
-  if (!usage) return;
-
-  // Historical jobs predate Agent-Net and retain their original receipt.
-  const receipt = await stored(
-    attempt.folder,
-    job.networkId ? "execution-receipt.json" : "dock-receipt.json",
-  );
-  if (
-    receipt?.version !== 1 ||
-    (job.networkId && receipt.clientId !== job.networkId) ||
-    !receipt.nodeId ||
-    (job.nodeId && receipt.nodeId !== job.nodeId) ||
-    receipt.runId !== attempt.runId ||
-    !object(receipt.input) ||
-    receipt.input.runId !== attempt.runId ||
-    receipt.input.provider !== job.provider ||
-    receipt.input.model !== job.model
-  )
+  if (usage && !(await validReceipt(job, attempt.folder, attempt.runId)))
     return;
-  const model = receipt.input.model;
+  if (attempt.link)
+    usage = await withInterruptedUsage(directory, job, attempt, usage);
+  if (!usage) return;
+  const model = job.model;
   return {
     runId,
     provider: job.provider,
