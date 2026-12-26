@@ -67,6 +67,7 @@ interface Job {
   nodeId?: string;
   provider?: string;
   model?: string;
+  modelLabel?: string;
   config?: {
     effort?: string;
     serviceTier?: string;
@@ -245,6 +246,8 @@ export interface HostContext {
   nodeId?: string;
   provider?: string;
   model?: string;
+  /** Display only. Never sent to the provider or used as a session key. */
+  modelLabel?: string;
   connectionId?: string;
   config?: {
     effort?: string;
@@ -272,6 +275,20 @@ export interface HostContext {
   /** Assigned by the host queue after confirmed delivery; never accepted over HTTP. */
   continuationReplyId?: string;
   queueOrder?: { laterPredecessor?: string; deferred: string[] };
+}
+
+export function hasModelLabel<
+  T extends { provider?: unknown; model?: unknown; modelLabel?: unknown },
+>(value: T): value is T & { modelLabel: string } {
+  return (
+    value.provider === "doubao" &&
+    typeof value.model === "string" &&
+    !!value.model.trim() &&
+    typeof value.modelLabel === "string" &&
+    !!value.modelLabel.trim() &&
+    value.modelLabel.length <= 200 &&
+    !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value.modelLabel)
+  );
 }
 
 function instructionBlock(text: string, start: number) {
@@ -553,6 +570,7 @@ export async function inspectHostRequest(
     nodeId: job.nodeId,
     provider: job.provider,
     model: job.model,
+    ...(hasModelLabel(job) && { modelLabel: job.modelLabel }),
     config: job.config,
     notSubmitted,
     hasReceipt: await exists(`${directory}/execution-receipt.json`),
@@ -762,6 +780,8 @@ export async function runHostRequest(args: {
         args.context?.model ??
         (job.provider === config.DEVICE_PROVIDER ? config.DEVICE_MODEL : "");
       if (effectiveModel) job.model = effectiveModel;
+      if (args.context && hasModelLabel(args.context))
+        job.modelLabel = args.context.modelLabel;
       if (args.context?.config) {
         job.config = args.context.sessionScopeVersion
           ? Object.fromEntries(

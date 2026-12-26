@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import type { HostRequestIdentity } from "../src/host-client.js";
 import type { AgentProfile } from "./agents.js";
 import { currentAttempt } from "./continuation.js";
-import { jobLocation } from "./execution-host.js";
+import { hasModelLabel, jobLocation } from "./execution-host.js";
 
 type UsageRequest = HostRequestIdentity & { runId: string };
 const object = (value: unknown): value is Record<string, unknown> =>
@@ -338,6 +338,12 @@ async function usageFor(row: UsageRequest, agent: AgentProfile) {
     return;
   if (attempt.link)
     usage = await withInterruptedUsage(directory, job, attempt, usage);
+  const identity = {
+    runId,
+    provider: job.provider,
+    ...(nonempty(job.model) && { model: job.model }),
+    ...(hasModelLabel(job) && { modelLabel: job.modelLabel }),
+  };
   if (!usage) {
     // A verified continuation already proves its interrupted parent ran.
     if (
@@ -346,16 +352,10 @@ async function usageFor(row: UsageRequest, agent: AgentProfile) {
         !notSubmitted &&
         (await validReceipt(job, attempt.folder, attempt.runId)))
     )
-      return { runId, provider: job.provider };
+      return identity;
     return;
   }
-  const model = job.model;
-  return {
-    runId,
-    provider: job.provider,
-    ...(typeof model === "string" && model ? { model } : {}),
-    ...usage,
-  };
+  return { ...identity, ...usage };
 }
 
 export async function readRuntimeUsage(

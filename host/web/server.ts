@@ -39,6 +39,7 @@ import {
 } from "../../src/room.js";
 import {
   HostRequestError,
+  hasModelLabel,
   inspectHostRequest,
   deliverPreparedReply,
   jobLocation,
@@ -1293,6 +1294,7 @@ async function main() {
           nodeId: job?.nodeId ?? null,
           provider: job?.provider ?? null,
           model: job?.model ?? null,
+          ...(job?.modelLabel && { modelLabel: job.modelLabel }),
           config: job?.config ?? null,
           state: inserted
             ? "inserted"
@@ -1785,6 +1787,7 @@ async function main() {
               "nodeId",
               "provider",
               "model",
+              "modelLabel",
               "config",
               "connectionId",
               "instructions",
@@ -1807,6 +1810,8 @@ async function main() {
       )
         reject(400, "执行上下文格式有误。");
       context = body.context as HostContext;
+      if (context.modelLabel !== undefined && !hasModelLabel(context))
+        reject(400, "模型显示名称无效。");
       if (
         context.originalDelivery !== undefined &&
         (context.originalDelivery !== true || !context.deliveryKeyHash)
