@@ -1,3 +1,4 @@
+import { readTurnUsage } from "@hutian-device/protocol";
 import { appendActivityEvent, sealActivityPage } from "./activity-events.mjs";
 import {
   selectChatContext,
@@ -658,6 +659,17 @@ export async function runExecution(argv, shared) {
         )
           throw new Error("session_identity_unconfirmed");
         state.state = "running";
+      }
+      // Keep the last verified turn subtotal in the same atomic activity
+      // snapshot. It survives paging, cancellation and lost terminal replies.
+      if (
+        call.kind === "event" &&
+        input.provider === "codex" &&
+        call.payload?.type === "codex_event" &&
+        call.payload.kind === "usage"
+      ) {
+        const usage = readTurnUsage(call.payload.usage);
+        if (usage) state.usageCheckpoint = { ...identity, usage };
       }
       await event(call.kind, call.payload);
       if (

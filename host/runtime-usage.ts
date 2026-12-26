@@ -1,3 +1,4 @@
+import { readTurnUsage } from "@hutian-device/protocol";
 import { lstat, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { HostRequestIdentity } from "../src/host-client.js";
@@ -48,28 +49,25 @@ async function stored(folder: string, name: string) {
   }
 }
 
-const count = (n: unknown): n is number =>
-  typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
-
-// Only the per-turn delta has this shape. Never use a session's cumulative
-// result.total or count reasoning (part of output) as a second charge.
-function reported(value: unknown) {
-  if (!object(value)) return;
+// Never read cumulative session totals. Partial and recovered counters are
+// alternate sources for one run, never additional charges.
+function reported(value: unknown, partial = false, recovered = false) {
+  const usage = readTurnUsage(value);
+  if (!usage) return;
   const {
     inputTokens: input,
     outputTokens: output,
     cachedInputTokens: cacheRead,
-    totalTokens,
-  } = value;
-  if (
-    !count(input) ||
-    !count(output) ||
-    !count(totalTokens) ||
-    input + output !== totalTokens ||
-    (cacheRead !== undefined && (!count(cacheRead) || cacheRead > input))
-  )
-    return;
-  return { input, output, ...(cacheRead !== undefined ? { cacheRead } : {}) };
+    cacheWriteTokens: cacheWrite,
+  } = usage;
+  return {
+    input,
+    output,
+    ...(cacheRead !== undefined && { cacheRead }),
+    ...(cacheWrite !== undefined && { cacheWrite }),
+    ...(partial && { partial: true }),
+    ...(recovered && { recovered: true }),
+  };
 }
 
 // This is an offline projection of executions admitted by the local host.
@@ -92,9 +90,9 @@ async function usageFor(row: UsageRequest, agent: AgentProfile) {
   const attempt = await currentAttempt(directory, runId);
   if (attempt.link && job.provider !== "codex") return;
 
-  // The root status projects a continuation under its original Matrix job.
-  // The run file, in contrast, always belongs to the native attempt itself.
-  function tokens(
+  // A terminal status can supersede the original response. A dropped
+  // connection may leave only a verified subtotal on the device or host.
+  function matching(
     snapshot: Awaited<ReturnType<typeof stored>>,
     status: boolean,
   ) {
@@ -103,18 +101,78 @@ async function usageFor(row: UsageRequest, agent: AgentProfile) {
       snapshot.runId !== (status ? runId : attempt.runId) ||
       snapshot.attemptId !== (status ? attempt.link?.runId : undefined) ||
       snapshot.provider !== job?.provider ||
-      (snapshot.nodeId !== undefined && snapshot.nodeId !== job?.nodeId) ||
-      !["completed", "failed", "cancelled"].includes(String(snapshot.state)) ||
-      !object(snapshot.result) ||
-      snapshot.result.runId !== attempt.runId ||
-      snapshot.result.state !== snapshot.state
+      (snapshot.nodeId !== undefined && snapshot.nodeId !== job?.nodeId)
     )
       return;
-    return reported(snapshot.result.usage);
+    return snapshot;
   }
-  const usage =
-    tokens(await stored(directory, "status.stdout.json"), true) ??
-    tokens(await stored(attempt.folder, "run.stdout.json"), false);
+  const status = matching(await stored(directory, "status.stdout.json"), true);
+  const run = matching(await stored(attempt.folder, "run.stdout.json"), false);
+  let usage;
+  for (const snapshot of [status, run]) {
+    if (!snapshot) continue;
+    const result = snapshot.result;
+    const terminal = ["completed", "failed", "cancelled"].includes(
+      String(snapshot.state),
+    );
+    if (
+      result !== undefined &&
+      (!object(result) ||
+        result.runId !== attempt.runId ||
+        result.state !== snapshot.state)
+    )
+      continue;
+    const candidate =
+      reported(
+        object(result) ? result.usage : undefined,
+        !terminal || (object(result) && result.usagePartial === true),
+      ) ??
+      reported(snapshot.usage, !terminal || snapshot.usagePartial === true);
+    if (candidate && !candidate.partial) {
+      usage = candidate;
+      break;
+    }
+    usage ??= candidate;
+  }
+  if (!usage && job.provider === "codex") {
+    const activity = await stored(directory, "activity.json");
+    const checkpoint = activity?.usageCheckpoint;
+    if (
+      activity?.runId === runId &&
+      activity.attemptId === attempt.link?.runId &&
+      object(checkpoint) &&
+      checkpoint.runId === attempt.runId &&
+      checkpoint.nodeId === job.nodeId &&
+      checkpoint.provider === job.provider
+    )
+      usage = reported(checkpoint.usage, true);
+  }
+  if (
+    !usage &&
+    (job.provider === "zcode" || job.provider === "dsh") &&
+    run?.state === "completed"
+  ) {
+    const extra = await stored(directory, "usage-recovery.json");
+    const result = run.result;
+    if (
+      extra?.version === 1 &&
+      extra.runId === runId &&
+      extra.nodeId === job.nodeId &&
+      extra.provider === job.provider &&
+      extra.model === job.model &&
+      object(result) &&
+      result.runId === runId &&
+      result.state === "completed" &&
+      result.stopReason === "end_turn" &&
+      typeof result.sessionId === "string" &&
+      result.sessionId === extra.sessionId &&
+      typeof extra.messageId === "string" &&
+      Array.isArray(result.messages) &&
+      result.messages.at(-1)?.phase === "final_answer" &&
+      result.messages.at(-1)?.id === extra.messageId
+    )
+      usage = reported(extra.usage, false, true);
+  }
   if (!usage) return;
 
   // Historical jobs predate Agent-Net and retain their original receipt.
