@@ -8,9 +8,8 @@ import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 
 const script = fileURLToPath(
-  new URL("../host/dock-runtime.mjs", import.meta.url),
+  new URL("./fixtures/admission-hook.mjs", import.meta.url),
 );
-const hook = new URL("./fixtures/admission-hook.mjs", import.meta.url).href;
 async function fixture(t) {
   const parent = await mkdtemp(join(tmpdir(), "matrix-admission-"));
   const root = join(parent, "run");
@@ -26,12 +25,16 @@ async function fixture(t) {
   ];
   await writeFile(prompt, "original question");
   await writeFile(manifest, JSON.stringify(input));
+  await writeFile(
+    join(root, "execution-owner.json"),
+    JSON.stringify({
+      clientId: "test-client",
+      endpoint: "ws://127.0.0.1:3358",
+    }),
+  );
   const args = [
-    "--import",
-    hook,
     script,
     "run",
-    "unused",
     "--interaction-dir",
     root,
     "--session-key",
@@ -121,8 +124,8 @@ for (const [mode, state, error, submission] of [
   });
 
 for (const [mode, file] of [
-  ["windows", "C:\\Dock\\input\\test.txt"],
-  ["windows-legacy", "C:\\Dock\\input\\test.txt"],
+  ["windows", "C:\\HutianDevice\\input\\test.txt"],
+  ["windows-no-platform", "C:\\HutianDevice\\input\\test.txt"],
   ["success", "/test/input/test.txt"],
 ])
   test(

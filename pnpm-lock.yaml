@@ -15,9 +15,12 @@ importers:
       '@eslint/js':
         specifier: 9.39.4
         version: 9.39.4
-      '@harness-dock/client':
-        specifier: link:../harness-dock/packages/client
-        version: link:../harness-dock/packages/client
+      '@hutian-device/agent-net':
+        specifier: link:../os/device/packages/agent-net
+        version: link:../os/device/packages/agent-net
+      '@hutian-device/protocol':
+        specifier: link:../os/device/packages/protocol
+        version: link:../os/device/packages/protocol
       '@types/node':
         specifier: 24.13.3
         version: 24.13.3

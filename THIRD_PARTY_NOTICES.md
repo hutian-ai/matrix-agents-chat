@@ -26,6 +26,9 @@ The core package imports the SDK as a dependency rather than bundling or relicen
 
 The deployment uses separately distributed [Synapse](https://github.com/element-hq/synapse) (`matrixdotorg/synapse:v1.164.2`, AGPL-3.0) and [PostgreSQL](https://www.postgresql.org/about/licence/) (`postgres:18.6-alpine`, PostgreSQL License). These services and their images retain their own notices. They are not included in the SDK tarball.
 
-[Harness Dock](https://github.com/hutian-ai/harness-dock) is an optional external execution integration. Its SDK, server, device application, dependencies and notices are supplied by that project; matrix-team-chat does not vendor its source or credentials.
-
-The optional interactive host uses `@harness-dock/client` from the project's `sdk-v0.1.2` distribution as a development dependency (MIT). It is not a dependency or bundled part of the core Matrix SDK tarball.
+The local execution host links `@hutian-device/agent-net` and
+`@hutian-device/protocol` from the adjacent Hutian OS source tree. The former
+uses Cindy's Apache-2.0 Agent-Net, private network runtime and attachment store.
+See [device notices](../os/device/THIRD_PARTY_NOTICES.md) and the distribution's
+NOTICE and LICENSE files. No execution service, network bundle, device code or
+credentials are included in the core Matrix SDK tarball.

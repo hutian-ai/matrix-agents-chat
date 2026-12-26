@@ -11,13 +11,13 @@ import {
   type OutputProgress,
   type StoredOutput,
 } from "./output-transfer.mjs";
-import { readSharedDock } from "./shared-execution.mjs";
+import { readExecution } from "./shared-execution.mjs";
 import type { MatrixClient } from "matrix-js-sdk";
 import {
   HostRequestError,
   inspectHostRequest,
   jobLocation,
-} from "./dock-host.js";
+} from "./execution-host.js";
 
 /** Read-only collection from the original run. Never prepares or executes again. */
 export async function retrieveHostOutputs(
@@ -38,7 +38,7 @@ export async function retrieveHostOutputs(
   if (!background) return collect(directory, job);
 
   // A browser only waits for admission. The worker keeps the original lock
-  // and can share its Dock connection with other runs after the tab closes.
+  // and can share its device connection with other runs after the tab closes.
   await new Promise<void>((accept, reject) => {
     const child = fork(new URL(import.meta.url), [scope, runId], {
       execArgv: ["--import", "tsx"],
@@ -105,19 +105,16 @@ async function collect(directory: string, job: Original, started?: () => void) {
     started?.();
     let collection: OutputCollection;
     try {
-      const result = await readSharedDock({
+      const result = await readExecution({
         kind: "outputs",
-        transfer: true,
-        independentWorker: Boolean(started),
         onProgress: save,
-        config: resolve(directory, "dock-client.json"),
-        receipt: resolve(attempt.folder, "dock-receipt.json"),
+
+        receipt: resolve(attempt.folder, "execution-receipt.json"),
         runId: attempt.runId,
         nodeId: job.nodeId,
         provider: job.provider,
       });
-      // An existing worker may still speak the whole-directory protocol.
-      collection = Array.isArray(result) ? { outputs: result } : result;
+      collection = result;
     } catch (error) {
       if (
         error instanceof Error &&
@@ -130,7 +127,7 @@ async function collect(directory: string, job: Original, started?: () => void) {
       collection = { outputs: [], issue: outputIssue(error) };
     }
     const { issue, outputs } = collection;
-    if (activity.outputs?.length) {
+    if (issue && activity.outputs?.length) {
       const previous: StoredOutput[] = JSON.parse(
         await readFile(resolve(directory, "outputs.json"), "utf8"),
       );
@@ -140,11 +137,12 @@ async function collect(directory: string, job: Original, started?: () => void) {
       }
     }
     if (outputs.length) {
-      await writeFileAtomic(
-        resolve(directory, "outputs.json"),
-        JSON.stringify(outputs),
-        { mode: 0o600 },
-      );
+      if (issue)
+        await writeFileAtomic(
+          resolve(directory, "outputs.json"),
+          JSON.stringify(outputs),
+          { mode: 0o600 },
+        );
       activity.outputs = outputs.map(({ reference, name, sha256 }) => ({
         reference,
         name,

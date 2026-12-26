@@ -1,8 +1,7 @@
-// Only loaded by the isolated admission regression test's Node import hook.
+// Only loaded by the isolated admission regression test's subprocess.
 import { appendFileSync } from "node:fs";
 
-export const loadClientOptions = async () => ({ clientId: "test-client" });
-export class ServerClient {
+export class TestConnection {
   node(nodeId) {
     const mode = process.env.ADMISSION_TEST_CASE;
     let callback;
@@ -39,10 +38,10 @@ export class ServerClient {
           if (mode === "prepare-busy") throw new Error("session_busy");
           if (mode === "prepare-storage-full")
             throw new Error("resource_exhausted:managed_state_bytes");
-          if (mode === "windows" || mode === "windows-legacy")
+          if (mode === "windows" || mode === "windows-no-platform")
             return {
-              outputDirectory: "C:\\Dock\\output",
-              skillDirectory: "C:\\Dock\\input",
+              outputDirectory: "C:\\HutianDevice\\output",
+              skillDirectory: "C:\\HutianDevice\\input",
             };
           return {
             outputDirectory: "/test/output",
@@ -55,7 +54,7 @@ export class ServerClient {
               { runId: input.runId, kind: "ready", payload: {} },
               { daemonId: "boot", nodeId },
             );
-          if (!["success", "windows", "windows-legacy"].includes(mode))
+          if (!["success", "windows", "windows-no-platform"].includes(mode))
             throw new Error(mode === "busy-after-ready" ? "device_busy" : mode);
           return {
             provider: "test",

@@ -88,7 +88,7 @@ export async function chatChanges(
   async function workerChanged(path: string, filename: string) {
     const active = filename.endsWith("active.json");
     const replay = filename.endsWith("activity-synced.json");
-    // Previews only display active/approval state. A queue reorder, a Dock
+    // Previews only display active/approval state. A queue reorder, a device
     // receipt or a history replay must not reload every tab's directory.
     const directory = active || filename.endsWith("attention.json");
     const folder = filename.split(/[/\\]/)[0];
@@ -141,14 +141,14 @@ export async function chatChanges(
                 "attention.json",
                 "observation.json",
                 "job.json",
-                "dock-receipt.json",
+                "execution-receipt.json",
               ].includes(name ?? "")
             )
               history.schedule(scope);
           }
           if (
             filename &&
-            /(?:^|[/\\])(?:active|job|attention|observation|dock-receipt|activity-synced)\.json$|(?:^|[/\\])queue[/\\][\da-f-]+\.json$/.test(
+            /(?:^|[/\\])(?:active|job|attention|observation|execution-receipt|activity-synced)\.json$|(?:^|[/\\])queue[/\\][\da-f-]+\.json$/.test(
               filename,
             )
           )

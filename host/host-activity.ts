@@ -9,7 +9,7 @@ import {
   jobLocation,
   inspectHostRequest,
   HostRequestError,
-} from "./dock-host.js";
+} from "./execution-host.js";
 
 // A lost worker may leave a live snapshot even after the coordinator
 // recovered the result. Only use a pair of timestamps from the same clock.

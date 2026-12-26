@@ -1,10 +1,7 @@
-import type { DeviceOutput } from "@harness-dock/client";
-export type StoredOutput = Omit<DeviceOutput, "contentBase64"> & {
-  size?: number;
-  contentBase64?: string;
-};
+import type { OutputEntry } from "@hutian-device/protocol";
+export type StoredOutput = OutputEntry;
 export type OutputIssue =
-  "limits" | "changed" | "offline" | "expired" | "unconfirmed";
+  "limits" | "empty" | "changed" | "offline" | "expired" | "unconfirmed";
 export type OutputCollection = { outputs: StoredOutput[]; issue?: OutputIssue };
 export type OutputProgress =
   | { stage: "preparing" }
@@ -16,9 +13,10 @@ export type OutputProgress =
       received: number;
       total: number;
     };
+export function publicOutputLinks(directory: string, text: string): string;
 export function outputIssue(error: unknown): OutputIssue;
 export function readStoredOutput(
   directory: string,
   entry: StoredOutput,
-  offset?: number,
-): Promise<StoredOutput & { contentBase64: string; offset?: number }>;
+  offset: number,
+): Promise<StoredOutput & { contentBase64: string; offset: number }>;

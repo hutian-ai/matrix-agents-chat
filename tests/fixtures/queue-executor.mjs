@@ -6,7 +6,7 @@ export class HostRequestError extends Error {}
 export function jobLocation(_agent, room, event) {
   return { directory: resolve(root, "records", room, event) };
 }
-// This executor only writes worker observations, never a Dock job.
+// This executor only writes worker observations, never a device job.
 export async function inspectHostRequest() {
   return null;
 }

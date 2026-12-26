@@ -8,14 +8,14 @@ import {
   type ActivityPage,
   type PublicEvent,
 } from "./activity-events.mjs";
-import { readSharedDock } from "./shared-execution.mjs";
+import { readExecution } from "./shared-execution.mjs";
 
 type Identity = { runId: string; nodeId: string; provider: string };
 type Job = Identity & {
   scope: string;
   version: number;
   interactive: boolean;
-  connectionFile: string;
+  networkId?: string;
 };
 type Activity = {
   attemptId?: string;
@@ -234,7 +234,7 @@ async function syncBatch(directory: string) {
     job.scope !== basename(directory) ||
     job.version !== 1 ||
     !job.interactive ||
-    job.connectionFile !== "dock-client.json" ||
+    !job.networkId ||
     !job.nodeId ||
     !job.provider ||
     !job.runId
@@ -262,12 +262,11 @@ async function syncBatch(directory: string) {
   )
     return "done";
   const after = saved?.after ?? 0;
-  const batch = await readSharedDock({
+  const batch = await readExecution({
     ...identity,
     kind: "historySync",
     after,
-    config: resolve(directory, job.connectionFile),
-    receipt: resolve(attempt, "dock-receipt.json"),
+    receipt: resolve(attempt, "execution-receipt.json"),
   });
   if ("unavailable" in batch || batch.truncated) {
     await write(attempt, file, {
@@ -303,7 +302,7 @@ async function syncBatch(directory: string) {
   return "done";
 }
 
-// Only one bounded batch at a time, sharing the worker's original Dock client.
+// Only one bounded batch at a time, sharing the worker's original execution session.
 // Startup also finds runs whose worker or host died before a terminal notice.
 export function historySync(root: string) {
   const queue = new Map<string, { due: number; wait: number }>();

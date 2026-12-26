@@ -1,18 +1,34 @@
-// The first independent worker holds the authenticated Dock clients until all
-// admitted calls finish. Other workers submit once over this private socket.
+// The long-lived controller owns sessions across requests. Native work stays on its device.
+import { fork } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { createServer, request } from "node:http";
-import { mkdir, readFile, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm, stat } from "node:fs/promises";
 import writeFileAtomic from "write-file-atomic";
-import { basename, dirname, resolve } from "node:path";
+import { basename, dirname, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import lockfile from "proper-lockfile";
-import { ServerClient, loadClientOptions } from "@harness-dock/client";
-import { runExecution } from "./dock-runtime.mjs";
-import { collectOutputs } from "./output-transfer.mjs";
+import { startController } from "@hutian-device/agent-net/controller";
+import { runExecution } from "./execution-runtime.mjs";
+import { collectOutputs, outputReferences } from "./output-transfer.mjs";
 import { runtimeInventory } from "./runtime-inventory.mjs";
 
 const directory = resolve(import.meta.dirname, "../.local/agent-host");
-const socketPath = resolve(directory, "execution.sock");
+const socketFile = resolve(
+  process.env.HUTIAN_EXECUTION_SOCKET || resolve(directory, "agent-net.sock"),
+);
+// Darwin can silently truncate long sockaddr_un paths, even through Node.
+// Use the same file relative to the host's working directory when shorter.
+const shortPath = relative(process.cwd(), socketFile);
+const socketPath =
+  Buffer.byteLength(shortPath) < Buffer.byteLength(socketFile)
+    ? shortPath
+    : socketFile;
+function checkSocket() {
+  if (
+    Buffer.byteLength(socketPath) > (process.platform === "darwin" ? 103 : 107)
+  )
+    throw Error("execution_socket_path_too_long");
+}
 
 const readErrors = new Set([
   "receipt_identity_conflict",
@@ -26,17 +42,12 @@ const readErrors = new Set([
   "device_disconnected",
 ]);
 
-async function readDock(query, connect) {
-  const options = await loadClientOptions(query.config);
+async function readExecutionState(query, shared) {
+  const { identity: options, connection: client } = shared;
+  if (query.kind === "identity") return options;
   if (query.kind === "inventory") {
-    if (query.clientId !== options.clientId)
-      throw new Error("connection_identity_changed");
-    const client = connect(options);
     await client.ready;
-    return {
-      clientId: options.clientId,
-      ...(await runtimeInventory(client, query.nodeId)),
-    };
+    return { ...options, ...(await runtimeInventory(client, query.nodeId)) };
   }
   if (!["status", "outputs", "history", "historySync"].includes(query.kind))
     throw new Error("invalid_request");
@@ -60,7 +71,6 @@ async function readDock(query, connect) {
     (query.provider && receipt.input.provider !== query.provider)
   )
     throw new Error("receipt_identity_conflict");
-  const client = connect(options);
   await client.ready;
   const peer = client.node(receipt.nodeId);
   if (!peer?.connected) throw new Error("device_offline");
@@ -79,7 +89,7 @@ async function readDock(query, connect) {
   };
   let original = await snapshot();
   if (query.kind === "historySync" || query.kind === "history") {
-    // The legacy on-demand read returns a full prefix. Background downloads
+    // The on-demand read returns a full prefix. Background downloads
     // commit their own cursor and yield the shared connection every five pages.
     const sync = query.kind === "historySync";
     if (!original || original.detailsExpired)
@@ -113,7 +123,6 @@ async function readDock(query, connect) {
       !["completed", "failed", "cancelled"].includes(original.state)
     )
       throw new Error("execution_unconfirmed");
-    if (!query.transfer) return peer.request("collect", id, 8000);
     const attempt = dirname(resolve(query.receipt));
     const root =
       basename(dirname(attempt)) === "attempts"
@@ -125,7 +134,17 @@ async function readDock(query, connect) {
       (attempt !== root && basename(attempt) !== id.runId)
     )
       throw new Error("receipt_identity_conflict");
-    return collectOutputs(peer, id.runId, root, undefined, query.onProgress);
+    const input = JSON.parse(
+      await readFile(resolve(attempt, "execution-input.json"), "utf8"),
+    );
+    if (input.runId !== id.runId || input.provider !== receipt.input.provider)
+      throw Error("receipt_identity_conflict");
+    const references = outputReferences(
+      input.outputDirectory,
+      original.result?.messages,
+      input.provider === "dsh" ? input.deliveryFile : undefined,
+    );
+    return collectOutputs(peer, id.runId, root, references, query.onProgress);
   }
   if (original?.state === "unknown") {
     // Reconcile replaces unknown with the native turn's terminal state.
@@ -170,12 +189,13 @@ async function readDock(query, connect) {
 }
 
 function perform(path, args, shared) {
-  return path === "/read"
-    ? readDock(args, shared.connect)
-    : runExecution(args, shared);
+  if (path === "/manage") return shared.manage(args);
+  if (path === "/read") return readExecutionState(args, shared);
+  return runExecution(args, shared);
 }
 
 function callOwner(path, args) {
+  checkSocket();
   return new Promise((accept, reject) => {
     const req = request(
       { socketPath, path, method: "POST", agent: false },
@@ -186,7 +206,7 @@ function callOwner(path, args) {
           for await (const chunk of res) {
             body += chunk;
             // Only opted-in reads stream newline-delimited progress. The last
-            // record remains the original JSON result, including on old owners.
+            // record remains the original JSON result.
             if (!args.onProgress) continue;
             let end;
             while ((end = body.indexOf("\n")) >= 0) {
@@ -195,11 +215,6 @@ function callOwner(path, args) {
             }
           }
           if (res.statusCode !== 200) {
-            // Previous workers return an empty 500 for an unknown socket route.
-            if (path === "/read" && res.statusCode === 500 && !body)
-              throw Object.assign(new Error("shared_read_unavailable"), {
-                code: "OLD_OWNER",
-              });
             throw new Error(
               readErrors.has(body) ? body : "execution_unconfirmed",
             );
@@ -222,51 +237,27 @@ function callOwner(path, args) {
   });
 }
 
-async function ownConnection(path, args, release) {
-  const clients = new Map();
-  const subscriptions = new Map();
-  const shared = {
-    connect(options) {
-      const key = JSON.stringify([options.endpoint, options.clientId]);
-      const existing = clients.get(key);
-      if (existing) {
-        if (
-          existing.options.token !== options.token ||
-          existing.options.identity?.bindingId !==
-            options.identity?.bindingId ||
-          existing.options.identity?.handle !== options.identity?.handle ||
-          existing.options.identity?.origin !== options.identity?.origin ||
-          existing.options.ca !== options.ca
-        )
-          throw new Error("connection_identity_changed");
-        return existing.client;
-      }
-      const client = new ServerClient(options);
-      clients.set(key, { client, options });
-      return client;
-    },
-    subscribe(peer, runId, handler) {
-      let handlers = subscriptions.get(peer);
-      if (!handlers) {
-        handlers = new Map();
-        peer.onExecutionCallback((call, context) => {
-          const route = handlers.get(call.runId);
-          if (!route) throw new Error("callback_expired");
-          return route(call, context);
-        });
-        subscriptions.set(peer, handlers);
-      }
-      if (handlers.has(runId)) throw new Error("duplicate_run");
-      handlers.set(runId, handler);
-      return () => handlers.delete(runId);
-    },
-  };
-  let inFlight = 1;
-  let closing = false;
+async function ownConnection() {
+  checkSocket();
+  process.umask(0o077);
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const release = await lockfile.lock(directory, {
+    stale: 10000,
+    update: 2000,
+  });
+  const shared = await startController(resolve(directory, "agent-net"), {
+    port: Number(process.env.HUTIAN_AGENT_NET_PORT || 3358),
+    address: process.env.HUTIAN_AGENT_NET_URL,
+  });
+  let inFlight = 0,
+    closing = false;
   const server = createServer(async (req, res) => {
     inFlight++;
     try {
-      if (req.method !== "POST" || !["/run", "/read"].includes(req.url))
+      if (
+        req.method !== "POST" ||
+        !["/run", "/read", "/manage"].includes(req.url)
+      )
         throw new Error("invalid_request");
       req.setEncoding("utf8");
       let body = "";
@@ -302,81 +293,91 @@ async function ownConnection(path, args, release) {
     }
   });
   server.timeout = 0;
+
   function finish() {
-    if (--inFlight === 0 && !closing) {
-      closing = true;
-      server.close(async () => {
-        try {
-          await Promise.allSettled(
-            [...clients.values()].map(({ client }) => client.close()),
-          );
-        } finally {
-          await release();
-        }
-      });
-    }
+    inFlight--;
+    if (closing && !inFlight) shutdown();
   }
-  try {
-    await rm(socketPath, { force: true });
-    await new Promise((ok, fail) => {
-      server.once("error", fail);
-      server.listen(socketPath, ok);
+  function shutdown() {
+    closing = true;
+    if (inFlight) return;
+    server.close(async () => {
+      try {
+        await shared.close();
+      } finally {
+        await release();
+        process.exit(0);
+      }
     });
-  } catch (error) {
-    await release();
-    throw error;
   }
-  try {
-    return await perform(path, args, shared);
-  } finally {
-    finish();
+  // Do not remove a user's file or a symbolic link supplied as a socket path.
+  const previous = await lstat(socketPath).catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (previous) {
+    if (!previous.isSocket() || previous.uid !== process.getuid?.())
+      throw Error("invalid_execution_socket");
+    await rm(socketPath);
   }
+  await new Promise((ok, fail) => {
+    server.once("error", fail);
+    server.listen(socketPath, ok);
+  });
+  process.once("disconnect", shutdown);
+  process.once("SIGTERM", shutdown);
+  if (!process.connected) shutdown();
 }
 
-async function useConnection(path, args, independentWorker) {
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  const deadline = Date.now() + 8000;
+// Fork a single owner with a lifetime independent of any submitted HTTP request.
+// An HTTP restart lets the old process finish admitted actions before releasing the lock.
+export function superviseExecution() {
+  let stopping = false,
+    child,
+    restart;
+  function launch() {
+    if (stopping) return;
+    child = fork(fileURLToPath(import.meta.url), ["--owner"], {
+      stdio: ["ignore", "ignore", "inherit", "ipc"],
+      execArgv: [],
+      detached: true,
+    });
+    child.once("exit", () => {
+      if (!stopping) restart = setTimeout(launch, 2000);
+    });
+  }
+  launch();
+  return () => {
+    stopping = true;
+    clearTimeout(restart);
+    if (child?.connected) child.disconnect();
+  };
+}
+async function useConnection(path, args) {
+  const deadline = Date.now() + 6500;
   for (;;) {
-    // Retry only connection refusal before submission. Never replay an accepted call.
     try {
       return await callOwner(path, args);
     } catch (error) {
-      if (!["ENOENT", "ECONNREFUSED"].includes(error.code)) throw error;
-    }
-    let release;
-    try {
-      release = await lockfile.lock(directory);
-    } catch (error) {
-      if (error.code !== "ELOCKED") throw error;
-      if (path === "/read" && Date.now() >= deadline) throw error;
-      await delay(100);
-      continue;
-    }
-    if (independentWorker) return ownConnection(path, args, release);
-    // The HTTP service may observe an idle device. Only an independent worker
-    // can take ownership of executions that must survive an HTTP restart.
-    let client;
-    try {
-      return await readDock(
-        args,
-        (options) =>
-          (client = new ServerClient({ ...options, connectTimeoutMs: 6000 })),
-      );
-    } finally {
-      try {
-        await client?.close();
-      } finally {
-        await release();
-      }
+      if (
+        !["ENOENT", "ECONNREFUSED"].includes(error.code) ||
+        Date.now() >= deadline
+      )
+        throw error;
+      await delay(120);
     }
   }
 }
-
-export const runSharedExecution = (args) => useConnection("/run", args, true);
-export const readSharedDock = (query) =>
-  useConnection(
-    "/read",
-    query,
-    query.kind === "status" ||
-      (query.kind === "outputs" && query.independentWorker === true),
-  );
+export const runSharedExecution = (args) => useConnection("/run", args);
+export const readExecution = (query) => useConnection("/read", query);
+export const executionIdentity = () => readExecution({ kind: "identity" });
+if (
+  process.argv[1] === fileURLToPath(import.meta.url) &&
+  process.argv[2] === "--owner" &&
+  process.send
+) {
+  await ownConnection().catch((error) => {
+    if (error.code !== "ELOCKED")
+      console.error("Agent-Net startup failed", error.code ?? error.name);
+    process.exit(1);
+  });
+}

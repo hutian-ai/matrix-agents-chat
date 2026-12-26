@@ -18,7 +18,7 @@
     "matrix:login:peer": "node --import tsx src/login.ts --peer",
     "matrix:room": "node --import tsx src/room-cli.ts",
     "chat": "node --import tsx src/message-cli.ts",
-    "agent": "node --import tsx host/dock-host.ts",
+    "agent": "node --import tsx host/execution-host.ts",
     "web": "pnpm web:build && pnpm host",
     "web:build": "vite build --config examples/web/vite.config.ts",
     "check": "tsc -p tsconfig.json",
@@ -39,7 +39,8 @@
   },
   "devDependencies": {
     "@eslint/js": "9.39.4",
-    "@harness-dock/client": "link:../harness-dock/packages/client",
+    "@hutian-device/agent-net": "link:../os/device/packages/agent-net",
+    "@hutian-device/protocol": "link:../os/device/packages/protocol",
     "@types/node": "24.13.3",
     "@types/proper-lockfile": "4.1.4",
     "@types/write-file-atomic": "4.0.3",
@@ -94,6 +95,6 @@
     "agents",
     "chat",
     "synapse",
-    "harness-dock"
+    "agent-net"
   ]
 }

@@ -1,5 +1,4 @@
-import type { ServerClient } from "@harness-dock/client";
 export function runtimeInventory(
-  client: ServerClient,
+  client: { listNodes(): unknown[] },
   nodeId?: string,
 ): Promise<{ nodes: Array<Record<string, unknown>> }>;

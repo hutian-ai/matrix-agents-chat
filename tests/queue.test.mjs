@@ -49,7 +49,7 @@ async function fixture(t) {
     ),
     copyFile(
       new URL("./fixtures/queue-executor.mjs", import.meta.url),
-      join(host, "dock-host.js"),
+      join(host, "execution-host.js"),
     ),
   ]);
   const worker = await tsImport(

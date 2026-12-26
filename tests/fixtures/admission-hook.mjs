@@ -1,14 +1,5 @@
-import { registerHooks } from "node:module";
-registerHooks({
-  resolve(name, context, next) {
-    if (name === "@harness-dock/client")
-      return {
-        shortCircuit: true,
-        url: new URL("./admission-peer.mjs", import.meta.url).href,
-      };
-    return next(name, context);
-  },
-});
+import { runExecution } from "../../host/execution-runtime.mjs";
+import { TestConnection } from "./admission-peer.mjs";
 
 // Only this isolated subprocess owns its fake caller catalog.
 globalThis.fetch = async (url) => {
@@ -18,3 +9,11 @@ globalThis.fetch = async (url) => {
     ? new Response(null, { status: 403 })
     : Response.json({ definitions: [] });
 };
+
+const result = await runExecution(process.argv.slice(2), {
+  identity: { clientId: "test-client", endpoint: "ws://127.0.0.1:3358" },
+  connection: new TestConnection(),
+  subscribe: (peer, _runId, callback) => peer.onExecutionCallback(callback),
+});
+process.stdout.write(result.stdout);
+process.exitCode = result.exitCode;

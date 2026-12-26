@@ -1,6 +1,8 @@
 # 验证与复现
 
-验收使用真实 Matrix / Synapse、Docker PostgreSQL 和实际 Dock / Codex，不用模拟回复证明模型成功。没有新增测试框架、fixture、自动化测试矩阵或 CI。
+以下为切换设备网络之前的历史记录。Agent-Net 接入与本机验证范围见[开发记录](development.md)。
+
+原验收使用真实 Matrix / Synapse、Docker PostgreSQL 和实际 Dock / Codex，不用模拟回复证明模型成功。没有新增测试框架、fixture、自动化测试矩阵或 CI。
 
 环境：macOS arm64、Node.js 22.23.3、pnpm 11.9.0、Docker / Colima、Synapse v1.164.2、PostgreSQL 18.6。执行设备由 Harness Dock App 的本机候选管理。以下范围不推广到未经验证的 Provider、设备或生产规模。
 
@@ -38,7 +40,7 @@
 
 1. 按 [部署说明](deployment.md)从干净目录运行 `pnpm install --frozen-lockfile`、`pnpm local:setup`、`pnpm doctor`、`pnpm web`。默认房间应有一位操作者和两位已准备身份的助手；尚未配置执行宿主时，网页不能伪装出 AI 回复。
 2. 按 [SDK](sdk.md)用一位助手自己的会话读取、回复一条消息，并沿同一 `transactionId` 再发送，核对事件 ID；用 `syncRoom` 保存游标后继续补收。
-3. 按 [Dock 接入](integration.md#在新环境配置-dock-宿主)准备自己的设备 / 原生登录，配置两位助手。网页发送消息后无任务，手动指定才有真实回复；随后转交一条 Agent 回复。
+3. 按 [执行设备接入](integration.md#在新环境配置执行宿主)准备自己的设备 / 原生登录，配置两位助手。网页发送消息后无任务，手动指定才有真实回复；随后转交一条 Agent 回复。
 4. 刷新页面、重复操作原消息，查看仍是同一运行和回复；需复现运行中重启时，先确认已取得回执与独立宿主锁，再停止网页进程并重启，核对同一运行及最终回复。不要终止独立宿主、设备后台或借保存的 PID 杀进程。断连和超时不能被当作取消。
 5. 对独立安装执行 `pnpm local:stop`、`pnpm local:up`，核对历史与成员；备份数据库和私有身份 / 回执后再做任何恢复操作。
 

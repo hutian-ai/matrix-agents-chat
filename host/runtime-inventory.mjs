@@ -10,19 +10,33 @@ export async function runtimeInventory(client, nodeId) {
         try {
           const peer = client.node(node.nodeId);
           const inventory = await peer.request("inventory", {}, 8000);
+          // A response from a replaced session is never a current inventory.
+          if (
+            !peer.connected ||
+            peer !== client.node(node.nodeId) ||
+            peer.daemonId !== node.daemonId ||
+            inventory.daemonId !== peer.daemonId ||
+            inventory.nodeId !== node.nodeId
+          )
+            throw Error("device_disconnected");
           // The inventory request can establish a direct path.
           const route = peer.route;
+          const rttMs = peer.rttMs;
           return {
             ...node,
             inventory,
-            ...(peer.connected &&
-            peer.daemonId === node.daemonId &&
-            (route === "lan" || route === "relay")
-              ? { route }
+            ...(route === "direct" || route === "relay"
+              ? { route, rttMs }
               : {}),
           };
         } catch {
-          return { ...node, inventory: null, error: "inventory_unconfirmed" };
+          const peer = client.node(node.nodeId);
+          return {
+            ...node,
+            connected: !!peer?.connected && peer.daemonId === node.daemonId,
+            inventory: null,
+            error: "inventory_unconfirmed",
+          };
         }
       }),
     ),

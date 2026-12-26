@@ -1,5 +1,5 @@
 import { chatSessionKey } from "./chat-session.js";
-import { loadClientOptions } from "@harness-dock/client";
+
 import {
   confirmedChatPosition,
   sessionPointerPath,
@@ -13,10 +13,11 @@ import { defineCommand, runMain } from "citty";
 import { cleanEnv, str } from "envalid";
 import { EventType, MsgType, type MatrixClient } from "matrix-js-sdk";
 import { currentAttempt, observeJob } from "./continuation.js";
+import { publicOutputLinks } from "./output-transfer.mjs";
 import { missingLaunchPath } from "./runtime-failure.mjs";
-import { runSharedExecution } from "./shared-execution.mjs";
+import { runSharedExecution, executionIdentity } from "./shared-execution.mjs";
 import lockfile from "proper-lockfile";
-import { x } from "tinyexec";
+
 import writeFileAtomic from "write-file-atomic";
 import { loadLocalRoom } from "../src/local.js";
 import { loadAgentProfiles, type AgentProfile } from "./agents.js";
@@ -46,10 +47,11 @@ interface Job {
   referenceIndexes?: number[];
   deliveryError?: string;
   deliveryKeyHash?: string;
+  deliveryFile?: string;
   originalDelivery?: true;
   silentNoUpdate?: boolean;
   skipped?: boolean;
-  connectionFile?: "dock-client.json";
+  networkId?: string;
   instructionsVersion?: string;
   instructionsLabel?: string;
   instructionsSource?: string;
@@ -64,7 +66,6 @@ interface Job {
     nativeMemory?: "disabled";
   };
   interactive?: boolean;
-  taskPolicyBridge?: boolean;
 }
 
 export interface HostResult {
@@ -83,10 +84,13 @@ export interface HostResult {
 export class HostRequestError extends Error {}
 
 /** Native completion and an acceptable chat delivery are separate facts. */
-export function finalAnswer(result: {
-  messages?: unknown;
-  stopReason?: unknown;
-}): { text: string; error?: never } | { text?: never; error: string } {
+export function finalAnswer(
+  result: {
+    messages?: unknown;
+    stopReason?: unknown;
+  },
+  directory?: string,
+): { text: string; error?: never } | { text?: never; error: string } {
   const text = Array.isArray(result.messages)
     ? result.messages
         .filter(
@@ -110,9 +114,32 @@ export function finalAnswer(result: {
         "执行已结束，但未提供可确认的最终回答；过程保留，未发送替代回复。",
     };
   }
-  if (Buffer.byteLength(text, "utf8") > 48000)
+  const message =
+    directory === undefined ? text : publicOutputLinks(directory, text);
+  if (Buffer.byteLength(message, "utf8") > 48000)
     return { error: "最终回答超过聊天交付长度限制；原结果保留，未截断发送。" };
-  return { text };
+  return { text: message };
+}
+
+// Never rewrite a native receipt or an already prepared Matrix transaction.
+async function deliveryDirectory(
+  directory: string,
+  runId: string,
+  attemptId?: string,
+): Promise<string> {
+  const attempt = await currentAttempt(directory, runId);
+  if (attempt.runId !== (attemptId ?? runId))
+    throw new HostRequestError("交付所对应的运行已变更。");
+  const input = JSON.parse(
+    await readFile(resolve(attempt.folder, "execution-input.json"), "utf8"),
+  );
+  if (
+    input.runId !== attempt.runId ||
+    typeof input.outputDirectory !== "string" ||
+    !input.outputDirectory
+  )
+    throw new HostRequestError("无法核对原运行的交付目录。");
+  return input.outputDirectory;
 }
 const executionStates = new Set([
   "queued",
@@ -128,11 +155,11 @@ function executionReason(response: {
   error?: unknown;
 }) {
   const error = response.result?.error ?? response.error;
-  // Older Dock versions return the native writer conflict as a terminal
+  // A device can return the native writer conflict as a terminal
   // failure. Explain the receipt without exposing its text or changing admission.
   if (response.state === "failed") {
     if (missingLaunchPath(error))
-      return "执行设备找不到启动所需的文件或路径。请在该设备的 Harness Dock 中刷新环境，检查安装位置和工作目录后重新发送。";
+      return "执行设备找不到启动所需的文件或路径。请在「远程连接」中刷新设备，检查安装位置和工作目录后重新发送。";
     if (typeof error === "string" && /process stopped responding/i.test(error))
       return "执行进程失去响应。请先在执行设备上核对原运行记录，确认是否已产生结果。";
     if (
@@ -167,17 +194,17 @@ function executionReason(response: {
   if (error === "model_unavailable")
     return "所选模型当前不可用，请在成员设置中更新模型后重新发送。";
   if (error === "unsupported_config" || error === "configuration_unavailable")
-    return "执行设备的 Dock 无法使用本轮请求的运行配置，本轮未启动。请核对设备的 Dock 版本和成员的 Runtime 配置。";
+    return "执行设备不支持当前运行配置，本轮未启动。请在「远程连接」核对设备版本和成员的运行环境。";
   if (error === "provider_installation_unavailable")
-    return "执行设备无法确定可用的安装位置，本轮未启动。请在该设备的 Harness Dock 中检查路径并刷新环境后重新发送。";
+    return "执行设备无法确定可用的安装位置，本轮未启动。请检查设备上的安装路径，再到「远程连接」刷新设备后重新发送。";
   if (error === "provider_unavailable" || error === "runtime_unavailable")
     return "所选执行环境当前不可用，请检查设备连接和成员设置。";
   if (error === "session_identity_unconfirmed")
-    return "原生会话与原运行的连接归属未能确认，请核对原会话和 Runtime。";
+    return "原生会话与原运行的连接归属未能确认，请核对原会话和运行环境。";
   if (error === "unresolved_execution")
-    return "设备上有待核对的旧运行，请先在 Dock 中核对。";
+    return "设备上还有任务的执行结果待确认。请先核对上次运行的状态。";
   if (error === "resource_exhausted:managed_state_bytes")
-    return "执行设备已达到 Dock 的本地存储上限，本轮未启动。请在该设备释放 Dock 存储空间或调整上限后重新发送。";
+    return "执行设备的任务存储空间已满，本轮未启动。请先补取未收齐的成果，或切换到其他可用设备后重试。";
   if (error === "not_submitted" || error === "execution_not_prepared")
     return "本次请求未提交执行，请检查执行环境后重新发送。";
   if (error === "image_input_unsupported")
@@ -216,6 +243,7 @@ export interface HostContext {
     nativeMemory?: "disabled";
   };
   deliveryKeyHash?: string;
+  deliveryFile?: string;
   originalDelivery?: true;
   silentNoUpdate?: boolean;
   executionMode?: "text" | "task";
@@ -405,7 +433,7 @@ export async function deliverPreparedReply(
       replyTo: eventId,
       text: frozen.text,
       ...(job.threadRootId ? { threadRootId: job.threadRootId } : {}),
-      transactionId: `dock-reply-${scope}`,
+      transactionId: `execution-reply-${scope}`,
     });
     job.replyEventId = sent.event_id;
     delete job.skipped;
@@ -517,7 +545,7 @@ export async function inspectHostRequest(
     model: job.model,
     config: job.config,
     notSubmitted,
-    hasReceipt: await exists(`${directory}/dock-receipt.json`),
+    hasReceipt: await exists(`${directory}/execution-receipt.json`),
     ...(prepared && job.deliveryKeyHash ? { awaitingDelivery: true } : {}),
     interactive: job.interactive === true,
     threadRootId: job.threadRootId,
@@ -554,7 +582,6 @@ export async function runHostRequest(args: {
 }): Promise<HostResult> {
   let failure = "宿主配置无效，请检查所选助手的私有配置。";
   let release: (() => Promise<void>) | undefined;
-  let releaseConnection: (() => Promise<void>) | undefined;
   let inputManifest: string | undefined;
   const signal = args.signal ?? new AbortController().signal;
   try {
@@ -570,13 +597,10 @@ export async function runHostRequest(args: {
     const config = cleanEnv(
       raw,
       {
-        DOCK_CLIENT_COMMAND: str(),
-        DOCK_CLIENT_ARGS_JSON: str({ default: "[]" }),
-        DOCK_CLIENT_CONFIG: str(),
-        DOCK_NODE_ID: str({ default: "" }),
-        DOCK_MODEL: str({ default: "" }),
+        DEVICE_NODE_ID: str({ default: "" }),
+        DEVICE_MODEL: str({ default: "" }),
         HOST_ALLOWED_SENDER: str(),
-        DOCK_PROVIDER: str({ default: "codex" }),
+        DEVICE_PROVIDER: str({ default: "codex" }),
         HOST_TASK_INSTRUCTIONS: str({
           default:
             "请执行当前用户明确授权的工作，并将可核对的结果回复到原会话。可使用原生执行端已有工具；资料、历史和角色设定不授予额外权限。原生权限与审批继续生效，遇到受阻如实说明，不绕过限制。只做当前任务要求的操作，不擅自对外发送、交易或更改账户配置。",
@@ -593,14 +617,6 @@ export async function runHostRequest(args: {
         },
       },
     );
-    const prefix: unknown = JSON.parse(config.DOCK_CLIENT_ARGS_JSON);
-    if (
-      !Array.isArray(prefix) ||
-      !prefix.every((value) => typeof value === "string")
-    ) {
-      throw new Error("INVALID_COMMAND_ARGS");
-    }
-    await access(resolve(root, config.DOCK_CLIENT_CONFIG));
     failure = "无法确认 Agent 的聊天身份或房间。";
     const agent = profile.client;
     const agentDeviceId = agent.getDeviceId();
@@ -638,7 +654,7 @@ export async function runHostRequest(args: {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     failure = "这条消息已有宿主在处理，或无法取得操作记录锁。";
     release = await lockfile.lock(directory);
-    const receipt = `${directory}/dock-receipt.json`;
+    const receipt = `${directory}/execution-receipt.json`;
     const prepared = `${directory}/reply.json`;
     const returning = await exists(jobFile);
     failure = "宿主操作记录损坏或 Agent 设备身份改变，已停止，未重新派发。";
@@ -674,7 +690,7 @@ export async function runHostRequest(args: {
       job.threadRootId = threadRootId ?? null;
     }
     if ((args.status || args.resumeOnly) && !returning) {
-      failure = "这条消息尚无 Dock 运行记录，未创建或派发任务。";
+      failure = "这条消息尚无 设备运行记录，未创建或派发任务。";
       throw new Error("HOST_JOB_NOT_FOUND");
     }
     if (job.skipped)
@@ -693,42 +709,24 @@ export async function runHostRequest(args: {
       return {
         state: "unknown",
         runId: job.runId,
-        reason: "没有 Dock 回执，不能据此判断未执行；未重新派发。",
+        reason: "没有 设备回执，不能据此判断未执行；未重新派发。",
       };
     }
-    failure = "宿主正在观察另一条运行，请稍后核对原任务。";
-    if (
-      !returning &&
-      !args.context?.interactive &&
-      args.context?.executionMode !== "task"
-    )
-      releaseConnection = await lockfile.lock(`${root}/.local/agent-host`);
-
     if (!returning) {
       failure = "无法保存宿主操作记录，未确认任务已创建。";
       signal.throwIfAborted();
-      let connectionPath = resolve(root, config.DOCK_CLIENT_CONFIG);
-      if (args.context?.connectionId) {
-        failure = "所选执行连接尚未由宿主授权配置，未派发。";
-        const connections = JSON.parse(
-          await readFile(resolve(root, ".local/host-connections.json"), "utf8"),
-        ) as Record<string, string>;
-        const selected = connections[args.context.connectionId];
-        if (typeof selected !== "string")
-          throw new Error("HOST_CONNECTION_NOT_CONFIGURED");
-        connectionPath = resolve(root, selected);
-      }
-      // Keep this operation's application credential with its original receipt.
-      // Changing a workspace connection never redirects observation of an old run.
-      const credential = JSON.parse(await readFile(connectionPath, "utf8"));
-      if (credential.caFile)
-        credential.caFile = resolve(connectionPath, "..", credential.caFile);
+      if (
+        args.context?.connectionId &&
+        args.context.connectionId !== "workspace"
+      )
+        throw Error("connection_identity_changed");
+      const identity = await executionIdentity();
+      job.networkId = identity.clientId;
       await writeFile(
-        resolve(directory, "dock-client.json"),
-        JSON.stringify(credential),
+        resolve(directory, "execution-owner.json"),
+        JSON.stringify(identity),
         { mode: 0o600, flag: "wx" },
       );
-      job.connectionFile = "dock-client.json";
       if (args.context?.instructionsVersion)
         job.instructionsVersion = args.context.instructionsVersion;
       if (args.context?.instructionsLabel)
@@ -737,11 +735,11 @@ export async function runHostRequest(args: {
         job.instructionsSource = args.context.instructionsSource;
       if (args.context?.runtimeLabel)
         job.runtimeLabel = args.context.runtimeLabel;
-      job.nodeId = args.context?.nodeId ?? config.DOCK_NODE_ID;
-      job.provider = args.context?.provider ?? config.DOCK_PROVIDER;
+      job.nodeId = args.context?.nodeId ?? config.DEVICE_NODE_ID;
+      job.provider = args.context?.provider ?? config.DEVICE_PROVIDER;
       const effectiveModel =
         args.context?.model ??
-        (job.provider === config.DOCK_PROVIDER ? config.DOCK_MODEL : "");
+        (job.provider === config.DEVICE_PROVIDER ? config.DEVICE_MODEL : "");
       if (effectiveModel) job.model = effectiveModel;
       if (args.context?.config) {
         job.config = args.context.sessionScopeVersion
@@ -755,19 +753,18 @@ export async function runHostRequest(args: {
       if (args.context?.deliveryKeyHash)
         job.deliveryKeyHash = args.context.deliveryKeyHash;
       if (args.context?.originalDelivery) job.originalDelivery = true;
+      if (args.context?.deliveryFile)
+        job.deliveryFile = args.context.deliveryFile;
       job.silentNoUpdate = args.context?.silentNoUpdate === true;
       // Tasks use the same native execution bridge as conversations. Native
       // Harness policy decides permissions; no application tool whitelist.
-      job.taskPolicyBridge = false;
-      job.interactive =
-        args.context?.interactive === true ||
-        args.context?.executionMode === "task";
+      job.interactive = true;
       await writeFileAtomic(jobFile, JSON.stringify(job, null, 2) + "\n", {
         mode: 0o600,
       });
     }
     if (!(await exists(prepared)) || args.status) {
-      failure = "Dock 运行尚未确认完成，回执已保留；再次操作只查询原运行。";
+      failure = "设备运行尚未确认完成，回执已保留；再次操作只查询原运行。";
       const retryAdmission =
         returning &&
         args.retryAdmission &&
@@ -783,15 +780,6 @@ export async function runHostRequest(args: {
       if (retryAdmission) commandArgs.push("--retry-admission", "yes");
       else if (returning) commandArgs.push("--reconcile");
       const attachments = source.content["org.hutian.agents-chat.attachments"];
-      if (
-        !returning &&
-        !job.interactive &&
-        Array.isArray(attachments) &&
-        attachments.length
-      )
-        throw new HostRequestError(
-          "此执行入口暂不支持附件，请从聊天的交互执行入口提交。",
-        );
       const historyMode =
         !returning && job.interactive && args.context?.toolBridgeToken
           ? args.context.chatHistoryMode
@@ -814,22 +802,21 @@ export async function runHostRequest(args: {
         let sessionKey: string;
         const jobs = resolve(directory, "..");
         if (historyMode && args.context?.sessionScopeVersion) {
-          const { endpoint, clientId } = await loadClientOptions(
-            resolve(directory, "dock-client.json"),
-          );
+          const { endpoint, clientId } = await executionIdentity();
+          if (clientId !== job.networkId)
+            throw Error("connection_identity_changed");
           const owner = {
             endpoint,
             clientId,
             nodeId: job.nodeId,
             provider: job.provider,
           };
-          sessionKey = await chatSessionKey(jobs, owner, {
+          sessionKey = chatSessionKey(owner, {
             agentId: agent.getSafeUserId(),
             roomId,
             threadRootId,
             sessionScopeVersion: args.context.sessionScopeVersion,
             config: job.config,
-            jobScope: (eventId) => jobLocation(agent, roomId, eventId).scope,
           });
           const pointerFile = sessionPointerPath(jobs, sessionKey, owner);
           try {
@@ -861,12 +848,7 @@ export async function runHostRequest(args: {
             .digest("hex");
         }
         commandArgs.push("--interaction-dir", directory);
-        if (job.taskPolicyBridge)
-          commandArgs.push(
-            "--runtime-bridge",
-            resolve(import.meta.dirname, "dock-runtime.mjs"),
-          );
-        else commandArgs.push("--session-key", sessionKey);
+        commandArgs.push("--session-key", sessionKey);
         if (Array.isArray(attachments) && attachments.length) {
           if (attachments.length > 5) throw new Error("ATTACHMENT_LIMIT");
           if (
@@ -1076,7 +1058,7 @@ export async function runHostRequest(args: {
           "--run-id",
           job.runId,
           "--provider",
-          args.context?.provider ?? config.DOCK_PROVIDER,
+          args.context?.provider ?? config.DEVICE_PROVIDER,
           "--prompt-file",
           promptFile,
           "--timeout-ms",
@@ -1085,60 +1067,41 @@ export async function runHostRequest(args: {
         if (job.nodeId) commandArgs.push("--node-id", job.nodeId);
         if (job.model) commandArgs.push("--model", job.model);
         if (job.config) {
-          if (!job.interactive || job.taskPolicyBridge)
-            throw new HostRequestError("此执行入口暂不支持本次模型选项。");
           commandArgs.push("--execution-config", JSON.stringify(job.config));
         }
       }
-      args.onProgress?.(
-        returning ? "正在查询原 Dock 运行。" : "正在通过 Dock 运行 Agent。",
-      );
-      const directBridge =
-        action === "run" && job.interactive && !job.taskPolicyBridge;
+      args.onProgress?.(returning ? "正在查询原运行。" : "正在连接执行设备。");
+      if (!job.networkId)
+        throw new HostRequestError(
+          "原任务未登记到当前设备网络，已保留历史记录，没有重新派发。",
+        );
+      const directBridge = action === "run";
       if (directBridge && !returning)
         await writeFileAtomic(savedArgs, JSON.stringify(commandArgs), {
           mode: 0o600,
         });
-      const argv = [
-        action,
-        job.connectionFile
-          ? resolve(directory, job.connectionFile)
-          : resolve(root, config.DOCK_CLIENT_CONFIG),
-        ...commandArgs,
-      ];
-      const sharedStatus =
-        action === "status" &&
-        job.interactive &&
-        !job.taskPolicyBridge &&
-        job.connectionFile;
-      if (!sharedStatus && !directBridge && !releaseConnection)
-        releaseConnection = await lockfile.lock(`${root}/.local/agent-host`);
-      const execution = sharedStatus
-        ? await observeJob(
-            directory,
-            job,
-            !!args.resumeOnly &&
-              !args.status &&
-              !job.replyEventId &&
-              !job.deliveryError,
-          ).then(
-            (snapshot) => ({
-              stdout: JSON.stringify(snapshot),
-              stderr: "",
-              exitCode: 0,
-            }),
-            (error: Error) => ({
-              stdout: "",
-              stderr: error.message,
-              exitCode: 1,
-            }),
-          )
-        : directBridge
-          ? await runSharedExecution(argv)
-          : await x(config.DOCK_CLIENT_COMMAND, [...prefix, ...argv], {
-              signal,
-              nodeOptions: { cwd: root, stdio: ["ignore", "pipe", "pipe"] },
-            });
+      const execution =
+        action === "status"
+          ? await observeJob(
+              directory,
+              job,
+              !!args.resumeOnly &&
+                !args.status &&
+                !job.replyEventId &&
+                !job.deliveryError,
+            ).then(
+              (snapshot) => ({
+                stdout: JSON.stringify(snapshot),
+                stderr: "",
+                exitCode: 0,
+              }),
+              (error: Error) => ({
+                stdout: "",
+                stderr: error.message,
+                exitCode: 1,
+              }),
+            )
+          : await runSharedExecution([action, ...commandArgs]);
       await writeFile(`${directory}/${action}.stderr.log`, execution.stderr, {
         mode: 0o600,
       });
@@ -1155,7 +1118,7 @@ export async function runHostRequest(args: {
         response?.runId === job.runId &&
         executionStates.has(response.state) &&
         (response.attemptId === undefined ||
-          (sharedStatus &&
+          (action === "status" &&
             job.provider === "codex" &&
             response.attemptId ===
               (await currentAttempt(directory, job.runId)).runId)) &&
@@ -1256,7 +1219,10 @@ export async function runHostRequest(args: {
             error:
               "原运行已结束，但详细结果已过期，无法补交最终回答；未重新执行。",
           }
-        : finalAnswer(response.result);
+        : finalAnswer(
+            response.result,
+            await deliveryDirectory(directory, job.runId, response.attemptId),
+          );
       if (answer.error !== undefined) {
         job.deliveryError = answer.error;
         await writeFileAtomic(jobFile, JSON.stringify(job, null, 2) + "\n", {
@@ -1281,7 +1247,7 @@ export async function runHostRequest(args: {
       await writeFileAtomic(
         prepared,
         JSON.stringify(
-          { text, transactionId: `dock-reply-${scope}` },
+          { text, transactionId: `execution-reply-${scope}` },
           null,
           2,
         ) + "\n",
@@ -1336,18 +1302,14 @@ export async function runHostRequest(args: {
   } finally {
     // Only this invocation's staging file; Matrix originals and prior jobs remain.
     if (inputManifest) await rm(inputManifest, { force: true }).catch(() => {});
-    try {
-      await releaseConnection?.();
-    } finally {
-      await release?.();
-    }
+    await release?.();
   }
 }
 
 export const main = defineCommand({
   meta: {
-    name: "dock-host",
-    description: "人工选择消息，经 Dock 运行 Agent 并关联回复",
+    name: "execution-host",
+    description: "人工选择消息，经 设备运行 Agent 并关联回复",
   },
   args: {
     event: { type: "string", required: true, description: "人选定的消息 ID" },
@@ -1359,7 +1321,7 @@ export const main = defineCommand({
     status: {
       type: "boolean",
       default: false,
-      description: "只查询原 Dock 运行，不派发或发送回复",
+      description: "只查询原 设备运行，不派发或发送回复",
     },
   },
   async run({ args }) {

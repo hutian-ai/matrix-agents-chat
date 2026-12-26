@@ -6,7 +6,6 @@ import {
   confirmedChatPosition,
 } from "./chat-continuity.mjs";
 // Optional execution bridge. Matrix and product authorization remain in the caller.
-import { ServerClient, loadClientOptions } from "@harness-dock/client";
 import {
   appendFile,
   mkdir,
@@ -17,13 +16,15 @@ import {
   rm,
 } from "node:fs/promises";
 import { basename, dirname, posix, resolve, win32 } from "node:path";
-import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { randomUUID, createHash } from "node:crypto";
 import writeFileAtomic from "write-file-atomic";
 import { missingLaunchPath } from "./runtime-failure.mjs";
-import { collectOutputs, outputIssue } from "./output-transfer.mjs";
-import { runtimeInventory } from "./runtime-inventory.mjs";
+import {
+  collectOutputs,
+  outputIssue,
+  outputReferences,
+} from "./output-transfer.mjs";
 
 async function optionalRecord(path) {
   try {
@@ -34,54 +35,10 @@ async function optionalRecord(path) {
   }
 }
 
-// Old pointers did not name a Dock connection. Verify their originating job
-// before adopting one in a connection-specific conversation.
-async function legacySession(jobs, logicalKey, owner) {
-  const pointer = await optionalRecord(
-    resolve(jobs, "sessions", logicalKey + ".json"),
-  );
-  if (!pointer) return null;
-  if (
-    !pointer.key?.startsWith(logicalKey + ":") ||
-    !pointer.runId ||
-    !pointer.nativeId
-  )
-    throw new Error("session_identity_unconfirmed");
-  for (const entry of await readdir(jobs, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !/^[\da-f]{64}$/i.test(entry.name)) continue;
-    const directory = resolve(jobs, entry.name);
-    const job = await optionalRecord(resolve(directory, "job.json"));
-    if (job?.runId !== pointer.runId) continue;
-    const [client, receipt, input] = await Promise.all(
-      ["dock-client.json", "dock-receipt.json", "execution-input.json"].map(
-        (name) => optionalRecord(resolve(directory, name)),
-      ),
-    );
-    if (
-      !client?.endpoint ||
-      !client.clientId ||
-      client.clientId !== receipt?.clientId ||
-      receipt.runId !== pointer.runId ||
-      receipt.input?.provider !== job.provider ||
-      receipt.nodeId !== job.nodeId ||
-      input?.runId !== pointer.runId ||
-      input.sessionKey !== pointer.key
-    )
-      throw new Error("session_identity_unconfirmed");
-    return client.endpoint === owner.endpoint &&
-      client.clientId === owner.clientId &&
-      job.nodeId === owner.nodeId &&
-      job.provider === owner.provider
-      ? pointer
-      : null;
-  }
-  throw new Error("session_identity_unconfirmed");
-}
-
-export async function runExecution(argv = process.argv.slice(2), shared) {
+export async function runExecution(argv, shared) {
   process.umask(0o077);
   const {
-    positionals: [command, config],
+    positionals: [command],
     values,
   } = parseArgs({
     args: argv,
@@ -127,37 +84,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       : undefined;
   const pending = new Map(),
     processing = new Set();
-  const readingInventory = new Set();
-  async function inventoryQueries() {
-    const folder = resolve(directory, "runtime-queries");
-    const names = await readdir(folder);
-    for (const name of readingInventory)
-      if (!names.includes(name)) readingInventory.delete(name);
-    for (const name of names) {
-      if (
-        !/^[\da-f-]{36}\.request\.json$/i.test(name) ||
-        readingInventory.has(name)
-      )
-        continue;
-      readingInventory.add(name);
-      const output = resolve(
-        folder,
-        name.replace(".request.json", ".response.json"),
-      );
-      try {
-        const query = JSON.parse(await readFile(resolve(folder, name), "utf8"));
-        if (query.clientId !== runtimeClientId)
-          throw new Error("client_mismatch");
-        await atomic(output, {
-          clientId: runtimeClientId,
-          ...(await runtimeInventory(client, query.nodeId)),
-        });
-      } catch {
-        await atomic(output, { error: "inventory_unconfirmed" });
-      }
-    }
-  }
-  let runtimeClientId;
+
   const state = {
     version: 1,
     runId: values["run-id"],
@@ -390,7 +317,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
   try {
     if (
       command !== "run" ||
-      !config ||
+      !shared?.identity ||
       !directory ||
       !values.receipt ||
       !values["run-id"] ||
@@ -402,13 +329,18 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       recursive: true,
       mode: 0o700,
     });
-    await mkdir(resolve(directory, "runtime-queries"), {
-      recursive: true,
-      mode: 0o700,
-    });
-    const options = await loadClientOptions(config);
+    const options = shared.identity;
+    const bound = await optionalRecord(
+      resolve(directory, "execution-owner.json"),
+    );
+    if (
+      !bound ||
+      bound.clientId !== options.clientId ||
+      bound.endpoint !== options.endpoint
+    )
+      throw Error("connection_identity_changed");
     endpoint = options.endpoint;
-    runtimeClientId = clientId = options.clientId;
+    clientId = options.clientId;
     if (prior) {
       const link = await optionalRecord(
         resolve(directory, "continuation.json"),
@@ -487,10 +419,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       };
       await mkdir(folder, { recursive: true, mode: 0o700 });
       sessionPath = sessionPointerPath(jobs, logicalKey, owner);
-      if (!waiting || prior)
-        sessionRecord =
-          (await optionalRecord(sessionPath)) ??
-          (await legacySession(jobs, logicalKey, owner));
+      if (!waiting || prior) sessionRecord = await optionalRecord(sessionPath);
       if (
         sessionRecord &&
         (!sessionRecord.key?.startsWith(logicalKey + ":") ||
@@ -665,7 +594,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       recursive: true,
       mode: 0o700,
     });
-    // Immutable receipt stays compatible with the existing CLI's observation path.
+    // The original owner and run ID are immutable.
     frozenInput = input;
     const receiptInput = {
       provider: input.provider,
@@ -707,7 +636,7 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
     }
     await persist();
     if (retry) admissionCall = "connect";
-    client = shared ? shared.connect(options) : new ServerClient(options);
+    client = shared.connection;
     await client.ready;
     const peer = client.node(identity.nodeId),
       boot = peer?.daemonId;
@@ -767,8 +696,8 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
           });
       }
       if (call.kind === "steering") {
-        // Older devices have no inventory flag. Only a positive callback
-        // proves support, and a later closed window does not revoke it.
+        // A positive callback confirms steering support for this run even
+        // when its current input window later closes.
         state.steering =
           state.steeringSupported !== false && call.payload.available === true;
         if (state.steering) state.steeringSupported = true;
@@ -883,11 +812,8 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
       }
       return null;
     };
-    remove = shared
-      ? shared.subscribe(peer, input.runId, handleCallback)
-      : peer.onExecutionCallback(handleCallback);
+    remove = shared.subscribe(peer, input.runId, handleCallback);
     let polling = false;
-    let reading = false;
     timer = setInterval(() => {
       if (!polling) {
         polling = true;
@@ -897,22 +823,13 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
             polling = false;
           });
       }
-      if (!reading) {
-        reading = true;
-        void inventoryQueries()
-          .catch(() => {})
-          .finally(() => {
-            reading = false;
-          });
-      }
     }, 200);
     materials ??= values["files-manifest"]
       ? JSON.parse(await readFile(values["files-manifest"], "utf8"))
       : [];
     if (!waiting && stagingManifest) await rm(stagingManifest);
     admissionCall = "inventory";
-    // Legacy Daemons cache inventory until explicitly refreshed. Invalidate only
-    // the failing connection's snapshot on the next request, never retry execute.
+    // Refresh only a failed inventory snapshot, never retry execution.
     const owner = [endpoint, clientId, peer.nodeId, input.provider];
     const ownerKey = createHash("sha256")
       .update(JSON.stringify(owner))
@@ -1002,6 +919,10 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
     const workspaceOutput = Boolean(
       job && job.deliveryKeyHash && !job.originalDelivery,
     );
+    const deliveryFile =
+      workspaceOutput && job.runId === input.runId
+        ? job.deliveryFile
+        : undefined;
     const prepared = await peer.request("prepare", {
       runId: input.runId,
       ...(workspaceOutput ? { workspaceOutput: true } : {}),
@@ -1032,6 +953,8 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
     await atomic(resolve(attempt, "execution-input.json"), {
       ...input,
       prompt: executionInput.prompt,
+      outputDirectory: prepared.outputDirectory,
+      ...(deliveryFile ? { deliveryFile } : {}),
       ...(images.length ? { images } : {}),
     });
     if (prior) {
@@ -1073,44 +996,15 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
         { mode: 0o600 },
       ).catch(() => {});
     }
-    // Chat is the primary result. Only fetch files explicitly linked by the final
-    // answer; an incidental output directory does not turn a chat into a bundle.
-    const finalText = (
-      Array.isArray(response.result.messages) ? response.result.messages : []
-    )
-      .filter(
-        (message) =>
-          message?.phase === "final_answer" && typeof message.text === "string",
-      )
-      .map((message) => message.text)
-      .join("\n");
-    const outputRoot =
-      prepared.outputDirectory.replaceAll("\\", "/").replace(/\/$/, "") + "/";
-    const references = new Set();
-    for (const match of finalText.matchAll(/\]\(([^)]+)\)/g)) {
-      try {
-        const path = decodeURIComponent(match[1].replace(/^<(.+)>$/, "$1"))
-          .replaceAll("\\", "/")
-          .replace(/^file:\/\/(?=\/)/i, "")
-          .replace(/^\/(?=[a-z]:\/)/i, "");
-        if (path.startsWith(outputRoot)) references.add(path);
-      } catch {
-        // Invalid link encoding cannot select a device file.
-      }
-    }
-    // Models can cite a delivered file as `…/output/name`. Only match an
-    // explicit top-level filename against the device manifest for this run.
-    const namedOutputs = new Set(
-      Array.from(
-        finalText.matchAll(/`(?:…\/|\.\.\.\/)?output\/([^`/\\\r\n]+)`/g),
-        (match) => match[1],
-      ),
+    const references = outputReferences(
+      prepared.outputDirectory,
+      response.result.messages,
+      deliveryFile,
     );
     if (
       ["completed", "failed", "cancelled"].includes(state.state) &&
-      (references.size > 0 || namedOutputs.size > 0)
+      references.size > 0
     ) {
-      for (const name of namedOutputs) references.add(outputRoot + name);
       try {
         state.outputProgress = { stage: "preparing" };
         await persist();
@@ -1118,21 +1012,17 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
           peer,
           input.runId,
           directory,
-          (file) => references.has(file.reference.replaceAll("\\", "/")),
+          references,
           (progress) => {
             state.outputProgress = progress;
             return persist();
           },
         );
-        if (issue) state.outputsIssue = issue;
-        else if (outputs.length < references.size)
-          state.outputsIssue = "changed";
-        await atomic(resolve(directory, "outputs.json"), outputs);
-        state.outputs = outputs.map((output) => {
-          const metadata = { ...output };
-          delete metadata.contentBase64;
-          return metadata;
-        });
+        if (issue) {
+          state.outputsIssue = issue;
+          await atomic(resolve(directory, "outputs.json"), outputs);
+        }
+        state.outputs = outputs;
         state.outputsState = state.outputsIssue ? "unconfirmed" : "available";
       } catch (error) {
         state.outputsState = "unconfirmed";
@@ -1274,20 +1164,9 @@ export async function runExecution(argv = process.argv.slice(2), shared) {
     for (const resolveDecision of pending.values()) resolveDecision("deny");
     if (directory && activityOwned) await persist().catch(() => {});
     remove?.();
-    if (!shared) await client?.close();
   }
   const stdout = JSON.stringify(result);
   const stderr = diagnostics.join("\n");
   const exitCode = result.error ? 2 : 0;
-  if (!shared) {
-    console.log(stdout);
-    if (stderr) console.error(stderr);
-    process.exitCode = exitCode;
-  }
   return { stdout, stderr, exitCode };
 }
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(resolve(process.argv[1])).href
-)
-  await runExecution();

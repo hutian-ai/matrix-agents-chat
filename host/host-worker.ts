@@ -17,7 +17,7 @@ import {
   runHostRequest,
   type HostResult,
   type HostContext,
-} from "./dock-host.js";
+} from "./execution-host.js";
 
 const root = resolve(import.meta.dirname, "..");
 const directory = resolve(root, ".local/host-worker");
@@ -709,7 +709,7 @@ export async function hostOutcome(
   return outcome;
 }
 
-/** 网页只启动独立宿主，不持有 Dock 应用连接；进程日志与结果均直接落到私有文件。 */
+/** 网页只启动独立宿主，不持有 设备执行连接；进程日志与结果均直接落到私有文件。 */
 export async function launchHostRequest(
   agent: AgentProfile,
   roomId: string,
@@ -849,7 +849,7 @@ async function startWorker(operation: Operation) {
 export const main = defineCommand({
   meta: {
     name: "chat-host-worker",
-    description: "独立持有聊天任务的 Dock 应用连接与交付过程",
+    description: "管理聊天任务的设备连接与成果交付",
   },
   args: {
     operation: {

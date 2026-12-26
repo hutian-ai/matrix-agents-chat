@@ -3,8 +3,8 @@ import { mkdir, readFile, readdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import writeFileAtomic from "write-file-atomic";
 import { sealInterruptedHistory } from "./activity-sync.js";
-import { readSharedDock, runSharedExecution } from "./shared-execution.mjs";
-import type { DeviceExecutionSnapshot } from "@harness-dock/client";
+import { readExecution, runSharedExecution } from "./shared-execution.mjs";
+import type { DeviceExecutionSnapshot } from "@hutian-device/protocol";
 
 type Job = {
   runId: string;
@@ -156,7 +156,7 @@ async function submit(directory: string, job: Job, link: Link, retry: boolean) {
     throw new Error("receipt_identity_conflict");
   const result = await runSharedExecution([
     "run",
-    resolve(directory, "dock-client.json"),
+
     "--node-id",
     source.nodeId,
     "--run-id",
@@ -172,7 +172,7 @@ async function submit(directory: string, job: Job, link: Link, retry: boolean) {
     "--prompt-file",
     resolve(folder, "prompt.txt"),
     "--receipt",
-    resolve(folder, "dock-receipt.json"),
+    resolve(folder, "execution-receipt.json"),
     ...(input.tools
       ? ["--caller-tools", resolve(directory, "caller-tools.json")]
       : []),
@@ -203,8 +203,7 @@ export async function observeJob(directory: string, job: Job, resume: boolean) {
   const active = await currentAttempt(directory, job.runId);
   const { runId, folder, link } = active;
   const query = {
-    config: resolve(directory, "dock-client.json"),
-    receipt: resolve(folder, "dock-receipt.json"),
+    receipt: resolve(folder, "execution-receipt.json"),
     runId,
     nodeId: job.nodeId,
     provider: job.provider,
@@ -241,7 +240,7 @@ export async function observeJob(directory: string, job: Job, resume: boolean) {
       };
     }
     // Preserve the real native result identity. Matrix delivery is keyed by
-    // the original job, whereas every Dock attempt owns its own receipt.
+    // the original job, whereas every execution attempt owns its own receipt.
     return {
       ...snapshot,
       runId: job.runId,
@@ -263,7 +262,7 @@ export async function observeJob(directory: string, job: Job, resume: boolean) {
         throw new Error("receipt_identity_conflict");
       return project(saved);
     }
-    const receipt = await read(folder, "dock-receipt.json");
+    const receipt = await read(folder, "execution-receipt.json");
     const waiting = await read(folder, "waiting-admission.json");
     if (!receipt || waiting) {
       if (!resume) return pending;
@@ -271,7 +270,7 @@ export async function observeJob(directory: string, job: Job, resume: boolean) {
       return project(await submit(directory, job, link, !!waiting));
     }
   }
-  const snapshot = await readSharedDock({ ...query, kind: "status" });
+  const snapshot = await readExecution({ ...query, kind: "status" });
   if (job.provider !== "codex" || snapshot?.state !== "cancelled")
     return project(snapshot);
   const marker = await read<{ runId: string; before: string; after: string }>(
@@ -327,7 +326,7 @@ export async function observeJob(directory: string, job: Job, resume: boolean) {
     )
   )
     return blocked;
-  const history = await readSharedDock({ ...query, kind: "history" });
+  const history = await readExecution({ ...query, kind: "history" });
   if (
     !history ||
     history.truncated ||

@@ -12,7 +12,7 @@
 
 - 创建和切换邀请制明文房间，邀请多位独立身份的助手。
 - 人与 Agent 使用相同的通信接口，发送、引用回复、分页读取历史。
-- 网页手动选择回复对象；通过 Harness Dock 取得真实回复。
+- 网页手动选择回复对象，由已授权的设备运行原生命令行工具。
 - 把 Agent 的回复连同人的要求转交给另一位，保留原生引用关系。
 - 保存同步位置，断线后补收；宿主通过原回执核对运行并恢复回复。
 - 可信后端通过 Matrix Application Service 创建无密码身份，再使用该身份自己的会话接入。
@@ -21,10 +21,10 @@
 
 需要 Node.js 22.19+、pnpm 11 和正在运行的 Docker。首次准备会下载固定版本的 Synapse / PostgreSQL 镜像；数据库使用持久卷，应用使用独立的非管理员数据库账号。
 
-本地执行宿主使用相邻的 [Harness Dock](https://github.com/hutian-ai/harness-dock) 源码。先将它放在 `../harness-dock`。修改连接 SDK 或协议后，重新构建 SDK，等当前任务完成再重启执行宿主和使用它的工作台 API。
+本地执行宿主使用同级 `os/device` 工作区内的设备协议和 Cindy Agent-Net 连接组件。更新后先构建设备工作区，等已开始的任务完成再重启宿主。
 
 ```sh
-(cd ../harness-dock && pnpm install --frozen-lockfile && pnpm --filter @harness-dock/client... build)
+(cd ../os/device && pnpm install --frozen-lockfile && pnpm build)
 pnpm install --frozen-lockfile
 pnpm local:setup
 pnpm web
@@ -32,7 +32,7 @@ pnpm web
 
 打开 http://127.0.0.1:3310/。安装器会生成私有配置、三个聊天身份和一个房间。重复执行 `local:setup` 复用原数据与身份；检测到既有手工环境时会明确停止，不覆盖原配置。
 
-初始助手通过外部应用接入，网页不会生成模拟 AI 回复。要调用真实模型，请按 [Dock 接入](docs/integration.md#在新环境配置-dock-宿主)配置你自己的执行宿主；已有本工作区配置可直接使用。SDK 接入不需要安装 Dock。
+助手接入说明见[配置执行宿主](docs/integration.md#在新环境配置执行宿主)。单独使用 Matrix SDK 不需要执行宿主。
 
 ```sh
 pnpm doctor          # 核对聊天身份、房间与宿主配置，不调用模型
@@ -49,7 +49,7 @@ pnpm local:up        # 再次启动
 2. 发送消息，选中原文，在“由谁回复”选择助手，再手动触发。
 3. 需要另一位接着处理时，点击回复下方的“转交给其他助手”，填写要求并发送。
 
-发送和邀请本身不调用模型。状态、回复与原请求对应；断连或未知结果不自动生成替代运行。各助手可以有独立身份与执行配置，当前宿主示例串行使用 Dock 应用连接。
+发送和邀请本身不调用模型。状态、回复与原请求对应；断连或未知结果不自动生成替代运行。各助手可以有独立身份与执行配置，执行宿主按设备和会话的实际并发能力派发任务。
 
 外部可信本机宿主可以通过 `POST /api/agents` 按稳定 ID 创建或更新受管助手；需要安装器生成的私有 Application Service 配置与已登记 namespace，旧部署应由运维增量登记。接口复用原用户会话与 device ID，不接受调用方提供凭据路径。创建后立即更新目录，无需重启网页。
 
@@ -57,7 +57,7 @@ pnpm local:up        # 再次启动
 
 ## SDK
 
-核心仅依赖官方 `matrix-js-sdk`，构建结果不包含网页、CLI 或 Dock。
+核心仅依赖官方 `matrix-js-sdk`，构建结果不包含网页、CLI 或设备执行组件。
 
 ```sh
 pnpm build
@@ -119,7 +119,7 @@ The optional host accepts an explicit task execution mode, a bounded per-request
 
 ### Interactive host integration
 
-New applications can opt into real tool-backed chat with `context.interactive: true` on `/api/agent`. The optional host returns public activity, native requests, confirmed controls, a persistent admission queue and collected outputs. It uses the public Dock SDK; the core Matrix SDK remains independent. The existing example UI retains its manual message/reply flow. See [stage 20](docs/stage-20.md) for interfaces, independent use and actual verification boundaries.
+New applications can opt into real tool-backed chat with `context.interactive: true` on `/api/agent`. The optional host returns public activity, native requests, confirmed controls, a persistent admission queue and collected outputs. The host owns an Agent-Net network. The Matrix SDK can be used independently. The existing example UI retains its manual message/reply flow. See [stage 20](docs/stage-20.md) for interfaces, independent use and actual verification boundaries.
 
 ### 可选执行宿主入口
 

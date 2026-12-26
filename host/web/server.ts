@@ -43,7 +43,7 @@ import {
   deliverPreparedReply,
   jobLocation,
   type HostContext,
-} from "../dock-host.js";
+} from "../execution-host.js";
 import {
   activeHostRequests,
   legacyHostRequest,
@@ -59,7 +59,7 @@ import {
 import { collapsedActivity, readActivityPage } from "../activity-history.js";
 import { readStoredOutput, type StoredOutput } from "../output-transfer.mjs";
 import { retrieveHostOutputs } from "../host-outputs.js";
-import { readHostRuntime } from "../host-runtime.js";
+import { readExecution, superviseExecution } from "../shared-execution.mjs";
 import {
   readHostActivity,
   rejectedPermissionTools,
@@ -73,7 +73,7 @@ import {
 } from "../agents.js";
 import {
   uploadChatFile,
-  uploadedChatFile,
+  uploadedChatFiles,
   downloadChatFile,
   type ChatFile,
 } from "../chat-files.js";
@@ -451,21 +451,17 @@ async function main() {
 
   app.get("/api/runtime", async (event) => {
     const query = new URL(event.req.url).searchParams;
-    const clientId = query.get("clientId");
     const nodeId = query.get("nodeId") ?? undefined;
-    if (
-      !clientId?.match(/^[\da-f-]{36}$/i) ||
-      (nodeId && !/^[\da-f-]{36}$/i.test(nodeId))
-    )
-      reject(400, "请选择有效执行连接。");
+    if (nodeId && !/^[\da-f-]{36}$/i.test(nodeId))
+      reject(400, "请选择有效设备。");
     try {
-      return await readHostRuntime(clientId, nodeId, agents);
+      return await readExecution({ kind: "inventory", nodeId });
     } catch (error) {
       reject(
         409,
         error instanceof HostRequestError
           ? error.message
-          : "执行连接暂不可读取，请核对原运行；不需要重新导入凭据。",
+          : "暂时无法读取设备，请检查远程连接。",
       );
     }
   });
@@ -574,7 +570,15 @@ async function main() {
       if (!message) return null;
       return {
         unread,
-        text: message.content.body.replace(/\s+/gu, " ").trim().slice(0, 200),
+        // Strip destinations before truncation so long device paths never appear as partial links.
+        text: message.content.body
+          .replace(
+            /!?\[([^\]\r\n]*)\]\((<[^>\r\n]+>|(?:[^()\r\n]|\([^()\r\n]*\))+)\)/g,
+            (_: string, label: string) => label || "附件",
+          )
+          .replace(/\s+/gu, " ")
+          .trim()
+          .slice(0, 200),
         timestamp: message.origin_server_ts,
         eventId: message.event_id,
         senderId: message.sender,
@@ -1711,9 +1715,17 @@ async function main() {
         body.uploadIds.some((id) => typeof id !== "string"))
     )
       reject(400, "每条消息最多附加五份文件。");
-    const attachments = await Promise.all(
-      ((body.uploadIds ?? []) as string[]).map((id) =>
-        uploadedChatFile(human, id),
+    const attachments = await uploadedChatFiles(
+      human,
+      (body.uploadIds ?? []) as string[],
+      roomId,
+      body.threadRootId,
+    ).catch((err: unknown) =>
+      reject(
+        400,
+        err instanceof Error && err.message === "attachment_limit"
+          ? "每条消息的附件合计不能超过 16 MiB。"
+          : "附件不可用，请在当前会话重新选择文件。",
       ),
     );
     // sendMessage checks encryption immediately before the write.
@@ -1785,6 +1797,7 @@ async function main() {
               "executionMode",
               "silentNoUpdate",
               "deliveryKeyHash",
+              "deliveryFile",
               "originalDelivery",
               "interactive",
             ].includes(key),
@@ -1797,6 +1810,16 @@ async function main() {
         (context.originalDelivery !== true || !context.deliveryKeyHash)
       )
         reject(400, "原回复交付设置无效。");
+      if (
+        context.deliveryFile !== undefined &&
+        (context.originalDelivery ||
+          context.executionMode !== "task" ||
+          context.provider !== "dsh" ||
+          !/^[a-f0-9]{64}$/.test(context.deliveryKeyHash ?? "") ||
+          typeof context.deliveryFile !== "string" ||
+          !/^[a-zA-Z0-9_-]{1,140}\.md$/.test(context.deliveryFile))
+      )
+        reject(400, "指定交付文件无效。");
       if (
         context.config !== undefined &&
         (!context.config ||
@@ -1957,7 +1980,7 @@ async function main() {
     if (!job) reject(409, "没有原任务记录，未发起新运行。");
     if (job.notSubmitted) reject(409, job.error ?? "本条请求未提交执行。");
     if (!job.hasReceipt)
-      reject(409, "原请求尚无 Dock 回执，无法确认执行状态；未重新派发。");
+      reject(409, "原请求还没有执行回执。无法确认执行状态，未重新派发。");
     return launch(
       agent,
       roomId,
@@ -2304,20 +2327,27 @@ async function main() {
   });
   app.post("/api/uploads", async (event) => {
     const body = await readBody<Record<string, unknown>>(event);
-    await requireRoom(body?.roomId);
+    const roomId = await requireRoom(body?.roomId);
     if (
       !body ||
+      (body.threadRootId !== undefined &&
+        (typeof body.threadRootId !== "string" ||
+          !body.threadRootId.startsWith("$") ||
+          body.threadRootId.length > 500)) ||
       typeof body.name !== "string" ||
       typeof body.mime !== "string" ||
       typeof body.contentBase64 !== "string"
     )
       reject(400, "文件格式有误。");
     try {
-      return await uploadChatFile(human, {
+      const { id } = await uploadChatFile(human, {
+        roomId,
+        ...(body.threadRootId ? { threadRootId: body.threadRootId } : {}),
         name: body.name,
         mime: body.mime,
         contentBase64: body.contentBase64,
       });
+      return { id };
     } catch {
       reject(400, "上传未完成，请检查文件名称和大小。");
     }
@@ -2376,11 +2406,8 @@ async function main() {
       );
       if (!output) reject(404, "文件未回流或超过大小限制。");
       const offset = query.get("offset");
-      return await readStoredOutput(
-        directory,
-        output,
-        offset === null ? undefined : Number(offset),
-      );
+      if (!offset || !/^\d+$/.test(offset)) reject(400, "读取位置无效。");
+      return await readStoredOutput(directory, output, Number(offset));
     } catch {
       reject(404, "这份成果当前不可读取。");
     }
@@ -2538,12 +2565,14 @@ async function main() {
     trustProxy: false,
   });
   await server.ready();
+  const closeExecution = superviseExecution();
   console.log(`聊天室已就绪：${origin}`);
   let closing = false;
   for (const signal of ["SIGINT", "SIGTERM"] as const)
     process.once(signal, () => {
       if (closing) return;
       closing = true;
+      closeExecution();
       directoryIndex.close();
       changes.close();
       void server.close(true).then(() => process.exit(0));

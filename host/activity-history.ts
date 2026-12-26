@@ -7,7 +7,7 @@ import {
   type ActivityPage,
   type PublicEvent,
 } from "./activity-events.mjs";
-import { readSharedDock } from "./shared-execution.mjs";
+import { readExecution } from "./shared-execution.mjs";
 
 type OriginalRun = {
   runId: string;
@@ -45,20 +45,20 @@ export function collapsedActivity<
   return { ...activity, events: [last], historyBefore: last.sequence };
 }
 
-// Old hosts discarded the start of a run. Only join Dock's observations
+// Old hosts discarded the start of a run. Only join the device's observations
 // when the entire retained public suffix agrees after the same projection.
-// Dock's sequence includes other runs and carries no wall-clock timestamps.
+// the device's sequence includes other runs and carries no wall-clock timestamps.
 async function recoverPrefix(
   directory: string,
   job: OriginalRun,
   before: number,
   tail: PublicEvent[],
 ) {
-  const history = await readSharedDock({
+  const history = await readExecution({
     ...job,
     kind: "history",
-    config: resolve(directory, "dock-client.json"),
-    receipt: resolve(directory, "dock-receipt.json"),
+
+    receipt: resolve(directory, "execution-receipt.json"),
   });
   if (!history || history.truncated) return false;
   const events: PublicEvent[] = [];
@@ -75,7 +75,7 @@ async function recoverPrefix(
   )
     return false;
   events.length = offset;
-  // These are ordering keys for the recovered prefix, not Dock IDs.
+  // These are ordering keys for the recovered prefix, not device IDs.
   let nextBefore: number | null = null;
   for (let start = 0; start < offset || start === 0; start += 100) {
     const end = Math.min(start + 100, offset);

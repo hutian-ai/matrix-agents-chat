@@ -1,6 +1,6 @@
 export function appendActivityEvent(events, type, payload, sequence, at) {
   // Private model reasoning is not part of the public activity transcript.
-  // Retain lifecycle facts and Dock's explicitly projected public summary only.
+  // Retain lifecycle facts and the device's explicitly projected public summary only.
   // Generic thought streams and arbitrary native reasoning fields stay private.
   if (["thought_delta", "reasoning_delta"].includes(payload?.type)) return;
   if (payload?.type === "text_delta" && payload.stream === "thought") return;

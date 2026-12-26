@@ -1,35 +1,31 @@
-import type {
-  DeviceExecutionSnapshot,
-  DeviceOutput,
-} from "@harness-dock/client";
+import type { DeviceExecutionSnapshot } from "@hutian-device/protocol";
 
+export function executionIdentity(): Promise<{
+  clientId: string;
+  endpoint: string;
+}>;
+export function superviseExecution(): () => void;
 interface OriginalRun {
-  config: string;
   receipt: string;
   runId: string;
   nodeId?: string | undefined;
   provider?: string | undefined;
 }
-export function readSharedDock(
+export function readExecution(
   query: OriginalRun & { kind: "status" },
 ): Promise<DeviceExecutionSnapshot | null>;
-export function readSharedDock(
+export function readExecution(
   query: OriginalRun & {
     kind: "outputs";
-    transfer: true;
-    independentWorker?: boolean;
     onProgress?: (
       progress: import("./output-transfer.mjs").OutputProgress,
     ) => Promise<void>;
   },
-): Promise<import("./output-transfer.mjs").OutputCollection | DeviceOutput[]>;
-export function readSharedDock(
-  query: OriginalRun & { kind: "outputs" },
-): Promise<DeviceOutput[]>;
-export function readSharedDock(
+): Promise<import("./output-transfer.mjs").OutputCollection>;
+export function readExecution(
   query: OriginalRun & { kind: "history" },
 ): Promise<{ events: unknown[]; truncated: boolean } | null>;
-export function readSharedDock(
+export function readExecution(
   query: OriginalRun & { kind: "historySync"; after: number },
 ): Promise<
   | { unavailable: "absent" | "expired" }
@@ -41,12 +37,14 @@ export function readSharedDock(
       entries: { sequence: number; payload: unknown }[];
     }
 >;
-export function readSharedDock(query: {
+export function readExecution(query: {
   kind: "inventory";
-  config: string;
-  clientId: string;
   nodeId?: string | undefined;
-}): Promise<{ clientId: string; nodes: Array<Record<string, unknown>> }>;
+}): Promise<{
+  clientId: string;
+  endpoint: string;
+  nodes: Array<Record<string, unknown>>;
+}>;
 
 export function runSharedExecution(args: string[]): Promise<{
   stdout: string;

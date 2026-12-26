@@ -320,7 +320,7 @@ os.chmod(path,0o600)
     `聊天环境已就绪。运行 pnpm web，打开 http://127.0.0.1:${stack.webPort}。`,
   );
   console.log(
-    "助手身份已准备好；真实模型回复需接入你自己的 SDK 宿主或 Harness Dock。",
+    "助手身份已准备好。要获得真实回复，请接入 SDK 宿主或在工作台登记执行设备。",
   );
 }
 

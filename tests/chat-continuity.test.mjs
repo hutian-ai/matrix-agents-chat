@@ -1,5 +1,5 @@
 import test from "node:test";
-import { finalAnswer } from "../host/dock-host.ts";
+import { finalAnswer } from "../host/execution-host.ts";
 import { rejectedPermissionTools } from "../host/host-activity.ts";
 import { MatrixError } from "matrix-js-sdk";
 import assert from "node:assert/strict";

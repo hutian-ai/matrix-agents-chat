@@ -1,5 +1,5 @@
 import { mkdir, readFile, stat } from "node:fs/promises";
-import { isAbsolute, relative, resolve } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { loadDotenv } from "c12";
 import { type MatrixClient } from "matrix-js-sdk";
 import { loadLocalClient, loadSessionFile } from "../src/local.js";
@@ -146,29 +146,37 @@ export async function ensureManagedAgent(input: {
         },
       ];
     }
+    // Store the same portable paths as local-stack. Validate the original
+    // paths while still in this workspace. Never rebase a foreign session.
+    const portable = (path: string) =>
+      relative(root, privateFile(path)).split(sep).join("/");
+    const save = () =>
+      writeFileAtomic(
+        resolve(local, "agents.json"),
+        JSON.stringify(
+          records.map((row) => ({
+            ...row,
+            sessionFile: portable(row.sessionFile),
+            ...(row.hostConfigFile
+              ? { hostConfigFile: portable(row.hostConfigFile) }
+              : {}),
+          })),
+          null,
+          2,
+        ),
+        { mode: 0o600 },
+      );
     if (existing) {
       if (
         existing.name !== input.name ||
         existing.description !== input.description
       ) {
         await existing.client.setDisplayName(input.name);
-        await writeFileAtomic(
-          resolve(local, "agents.json"),
-          JSON.stringify(
-            records.map((record) =>
-              record.id === input.id
-                ? {
-                    ...record,
-                    name: input.name,
-                    description: input.description,
-                  }
-                : record,
-            ),
-            null,
-            2,
-          ),
-          { mode: 0o600 },
-        );
+        const record = records.find((row) => row.id === input.id);
+        if (!record) throw new Error("AGENT_CONFIG_INVALID");
+        record.name = input.name;
+        record.description = input.description;
+        await save();
       }
       return { ...existing, name: input.name, description: input.description };
     }
@@ -239,11 +247,7 @@ export async function ensureManagedAgent(input: {
       throw new Error("AGENT_IDENTITY_MISMATCH");
     await client.setDisplayName(input.name);
     records.push({ ...input, sessionFile, hostConfigFile });
-    await writeFileAtomic(
-      resolve(local, "agents.json"),
-      JSON.stringify(records, null, 2),
-      { mode: 0o600 },
-    );
+    await save();
     return { ...input, client, hostConfigFile };
   } finally {
     await release();
