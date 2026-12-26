@@ -1,5 +1,7 @@
 import { matrixTraffic } from "./matrix-traffic.js";
+import { fork } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -120,13 +122,37 @@ async function applyPositions(positions: QueuePosition[]) {
 
 const positionOf = (item: Queued) => item.position ?? item.createdAt;
 
+// A dispatched row is terminal and no longer contains the execution context.
+// Still check the file identity on each pass. Never cache pending work, locks,
+// cancellation, admission or a predecessor's actual execution outcome.
+const dispatched = new Map<string, { version: string; row: Queued }>();
+async function queueEntry(name: string) {
+  const path = resolve(queueDirectory, name);
+  const saved = dispatched.get(name);
+  const file = await lstat(path, { bigint: true }).catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  });
+  if (!file) return null;
+  const version = `${file.ino}:${file.ctimeNs}:${file.size}`;
+  if (saved?.version === version) return { ...saved.row };
+  const row = await readJson<Queued>(path);
+  if (row?.state === "dispatched" && !row.context)
+    dispatched.set(name, { version, row: { ...row } });
+  else dispatched.delete(name);
+  return row;
+}
+
 export async function queueEntries() {
   await mkdir(queueDirectory, { recursive: true, mode: 0o700 });
-  const entries = await Promise.all(
-    (await readdir(queueDirectory))
-      .filter((n) => /^[\da-f-]{36}\.json$/i.test(n))
-      .map((n) => readJson<Queued>(resolve(queueDirectory, n))),
+  const names = new Set(
+    (await readdir(queueDirectory)).filter((n) =>
+      /^[\da-f-]{36}\.json$/i.test(n),
+    ),
   );
+  for (const name of dispatched.keys())
+    if (!names.has(name)) dispatched.delete(name);
+  const entries = await Promise.all(Array.from(names, queueEntry));
   return entries
     .filter((q): q is Queued => q !== null)
     .sort((a, b) => positionOf(a) - positionOf(b));
@@ -942,29 +968,99 @@ export async function launchHostRequest(
   }
 }
 
+// Preload only the code. No identity, room, lock or request is held while
+// waiting. An assigned worker remains detached and processes exactly one id.
+function spawnWorker() {
+  const child = fork(
+    resolve(import.meta.dirname, "host-worker.ts"),
+    ["--standby"],
+    {
+      cwd: root,
+      execArgv: ["--import", "tsx"],
+      detached: true,
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+    },
+  );
+  child.unref();
+  child.channel?.unref();
+  return child;
+}
+
+let idle: ReturnType<typeof spawnWorker> | undefined;
+let expiry: NodeJS.Timeout | undefined;
+
+export function prepareHostWorker() {
+  if (idle?.connected) {
+    expiry?.refresh();
+    return;
+  }
+  try {
+    const child = spawnWorker();
+    idle = child;
+    const forget = () => {
+      if (idle !== child) return;
+      idle = undefined;
+      clearTimeout(expiry);
+    };
+    child.once("error", forget);
+    child.once("exit", forget);
+    expiry = setTimeout(() => {
+      if (idle !== child) return;
+      forget();
+      if (child.connected) child.disconnect();
+    }, 60_000).unref();
+  } catch {
+    // An unavailable preload leaves the normal launch path intact.
+  }
+}
+
+async function launchWorker(operation: Operation) {
+  if (operation.context?.interactive && idle?.connected) {
+    const child = idle;
+    idle = undefined;
+    clearTimeout(expiry);
+    let failed = false;
+    child.once("error", () => {
+      failed = true;
+    });
+    child.send(operation.id, (error) => {
+      if (error) failed = true;
+    });
+    // After handing off an id, never start a replacement on an uncertain result.
+    return () => failed || child.exitCode !== null || child.signalCode !== null;
+  }
+
+  const log = await open(resolve(directory, `${operation.id}.log`), "a", 0o600);
+  try {
+    const child = x(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        resolve(import.meta.dirname, "host-worker.ts"),
+        "--operation",
+        operation.id,
+      ],
+      {
+        persist: true,
+        nodeOptions: { cwd: root, stdio: ["ignore", log.fd, log.fd] },
+      },
+    );
+    child.process?.unref();
+    return () =>
+      child.exitCode !== undefined || child.process?.exitCode !== null;
+  } finally {
+    await log.close();
+  }
+}
+
 async function startWorker(operation: Operation) {
   await mkdir(execution, { recursive: true, mode: 0o700 });
   const requestFile = resolve(directory, `${operation.id}.json`);
   await writeFileAtomic(requestFile, JSON.stringify(operation), {
     mode: 0o600,
   });
-  const log = await open(resolve(directory, `${operation.id}.log`), "a", 0o600);
-  const child = x(
-    process.execPath,
-    [
-      "--import",
-      "tsx",
-      resolve(import.meta.dirname, "host-worker.ts"),
-      "--operation",
-      operation.id,
-    ],
-    {
-      persist: true,
-      nodeOptions: { cwd: root, stdio: ["ignore", log.fd, log.fd] },
-    },
-  );
-  child.process?.unref();
-  await log.close();
+  const exited = await launchWorker(operation);
   for (let attempt = 0; attempt < 100; attempt++) {
     const [running, outcome] = await Promise.all([
       lockedOperation(sessionDirectory(operation), sessionDirectory(operation)),
@@ -975,7 +1071,7 @@ async function startWorker(operation: Operation) {
       return;
     }
     if (running?.id === operation.id) return;
-    if (child.exitCode !== undefined || child.process?.exitCode !== null) break;
+    if (exited()) break;
     await delay(50);
   }
   // 不终止未知启动状态的宿主，后续仍按原消息 / 回执核对。
@@ -1174,9 +1270,36 @@ if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 ) {
-  const traffic = matrixTraffic();
-  process.once("exit", () =>
-    console.log(JSON.stringify({ matrixRequests: traffic.counts })),
-  );
-  await runMain(main);
+  if (process.argv[2] === "--standby") {
+    const id = await new Promise<unknown>((resolve) => {
+      if (!process.connected) return resolve(null);
+      process.once("message", resolve);
+      process.once("disconnect", () => resolve(null));
+    });
+    if (process.connected) process.disconnect();
+    if (typeof id === "string" && /^[\da-f-]{36}$/u.test(id)) {
+      const traffic = matrixTraffic();
+      process.once("exit", () => {
+        try {
+          appendFileSync(
+            resolve(directory, id + ".log"),
+            JSON.stringify({ matrixRequests: traffic.counts }) + "\n",
+            { mode: 0o600 },
+          );
+        } catch {
+          // The receipt, not the optional traffic log, records the outcome.
+        }
+      });
+      // Keep the worker's command line contract for profile loaders and the
+      // normal CLI parser after transferring ownership from the parent.
+      process.argv.splice(2, 1, "--operation", id);
+      await runMain(main);
+    }
+  } else {
+    const traffic = matrixTraffic();
+    process.once("exit", () =>
+      console.log(JSON.stringify({ matrixRequests: traffic.counts })),
+    );
+    await runMain(main);
+  }
 }

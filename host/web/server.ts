@@ -51,6 +51,7 @@ import {
   hostOutcome,
   launchHostRequest,
   queueEntries,
+  prepareHostWorker,
   pumpHostQueue,
   changeQueuedRequest,
   insertQueuedRequest,
@@ -1764,6 +1765,11 @@ async function main() {
     return { eventId: sent.event_id };
   });
 
+  // No room, member, message or execution credentials are accepted here.
+  app.post("/api/agent/prepare", () => {
+    prepareHostWorker();
+    return { ok: true };
+  });
   app.post("/api/agent", async (event) => {
     const body = await readBody<{ context?: unknown; roomId?: unknown }>(event);
     const room = await syncedRoom(body?.roomId, "dispatch");
@@ -2089,7 +2095,13 @@ async function main() {
   // live job after the wait, before any activity is returned.
   const observed = new Map<
     string,
-    { directory: string; cursor: string; expires: number }
+    {
+      directory: string;
+      cursor: string;
+      expires: number;
+      deliveredAt: number;
+      leading: boolean;
+    }
   >();
   app.get("/api/agent/activity-changes", async (event) => {
     const query = Object.fromEntries(new URL(event.req.url).searchParams);
@@ -2159,10 +2171,19 @@ async function main() {
         if (event.req.signal.aborted) finish();
       });
     }
-    // Batch a burst of token updates before checking access. The first
-    // snapshot, independent approval checks and controls do not wait here.
+    // Send the first delta after a pause and its immediate successor (often
+    // message_completed for a short reply) without the normal batching delay.
+    // Neither path skips the current audience and job checks below.
     event.req.signal.throwIfAborted();
-    if (previous && query.cursor && previous.cursor === query.cursor)
+    const leading =
+      !previous || performance.now() - previous.deliveredAt >= 500;
+    if (
+      previous &&
+      query.cursor &&
+      previous.cursor === query.cursor &&
+      !leading &&
+      !previous.leading
+    )
       await delay(140, undefined, { signal: event.req.signal });
     const source =
       query.cursor !== undefined
@@ -2183,7 +2204,13 @@ async function main() {
           reject(409, "成员身份已变更，请重新核对。");
       }
       observed.delete(key);
-      observed.set(key, { directory, cursor, expires: source.expires });
+      observed.set(key, {
+        directory,
+        cursor,
+        expires: source.expires,
+        deliveredAt: performance.now(),
+        leading,
+      });
       if (observed.size > 128) observed.delete(observed.keys().next().value!);
     }
     return {
@@ -2570,13 +2597,21 @@ async function main() {
     };
   });
   let pumping = false;
+  let pumpAgain = false;
   function pump() {
-    if (pumping) return;
+    if (pumping) {
+      pumpAgain = true;
+      return;
+    }
     pumping = true;
     void pumpHostQueue(agents)
       .catch(() => {})
       .finally(() => {
         pumping = false;
+        if (pumpAgain) {
+          pumpAgain = false;
+          pump();
+        }
       });
   }
   setInterval(pump, 3000).unref();
