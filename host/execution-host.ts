@@ -208,6 +208,8 @@ function executionReason(response: {
     return "执行设备无法确定可用的安装位置，本轮未启动。请检查设备上的安装路径，再到「远程连接」刷新设备后重新发送。";
   if (error === "provider_unavailable" || error === "runtime_unavailable")
     return "所选执行环境当前不可用，请检查设备连接和成员设置。";
+  if (error === "codex_session_account_changed")
+    return "当前 Codex 账号无法续接原会话，本轮未启动。请在执行设备上切回原账号，或新建会话。";
   if (error === "session_identity_unconfirmed")
     return "原生会话与原运行的连接归属未能确认，请核对原会话和运行环境。";
   if (error === "unresolved_execution")

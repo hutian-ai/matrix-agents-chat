@@ -1088,6 +1088,7 @@ export async function runExecution(argv, shared) {
         "model_unavailable",
         "unsupported_config",
         "configuration_unavailable",
+        "codex_session_account_changed",
         "execution_not_prepared",
         "invalid_attachment",
         "file_limits_exceeded",
