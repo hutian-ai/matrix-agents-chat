@@ -9,6 +9,28 @@ import { jobLocation } from "./execution-host.js";
 type UsageRequest = HostRequestIdentity & { runId: string };
 const object = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
+const nonempty = (value: unknown): value is string =>
+  typeof value === "string" && !!value.trim();
+
+// A receipt or a ready session can predate the first prompt. Only use
+// evidence from a matching native turn, including one stopped after it began.
+function startedTurn(provider: string, result: Record<string, unknown>) {
+  if (result.state === "completed") return true;
+  if (provider === "codex")
+    return nonempty(result.threadId) && nonempty(result.turnId);
+  return (
+    nonempty(result.sessionId) &&
+    ((result.state === "cancelled" && result.stopReason === "cancelled") ||
+      (Array.isArray(result.messages) &&
+        result.messages.some(
+          (m) =>
+            object(m) &&
+            nonempty(m.id) &&
+            !m.id.startsWith("turninfo_") &&
+            nonempty(m.text),
+        )))
+  );
+}
 
 export function validUsageRequests(value: unknown): value is UsageRequest[] {
   return (
@@ -226,6 +248,10 @@ async function usageFor(row: UsageRequest, agent: AgentProfile) {
   }
   const status = matching(await stored(directory, "status.stdout.json"), true);
   const run = matching(await stored(attempt.folder, "run.stdout.json"), false);
+  const notSubmitted = [status, run].some(
+    (s) => s?.submission === "not_submitted",
+  );
+  let executed = false;
   let usage;
   for (const snapshot of [status, run]) {
     if (!snapshot) continue;
@@ -240,6 +266,7 @@ async function usageFor(row: UsageRequest, agent: AgentProfile) {
         result.state !== snapshot.state)
     )
       continue;
+    if (object(result)) executed ||= startedTurn(job.provider, result);
     const candidate =
       reported(
         object(result) ? result.usage : undefined,
@@ -254,6 +281,22 @@ async function usageFor(row: UsageRequest, agent: AgentProfile) {
   }
   if (!usage && job.provider === "codex") {
     const activity = await stored(directory, "activity.json");
+    if (
+      activity?.version === 1 &&
+      activity.runId === runId &&
+      activity.attemptId === attempt.link?.runId &&
+      Array.isArray(activity.events)
+    )
+      executed ||= activity.events.some(
+        (entry) =>
+          object(entry) &&
+          entry.type === "event" &&
+          object(entry.payload) &&
+          entry.payload.type === "codex_event" &&
+          entry.payload.kind === "turn_started" &&
+          nonempty(entry.payload.threadId) &&
+          nonempty(entry.payload.turnId),
+      );
     const checkpoint = activity?.usageCheckpoint;
     if (
       activity?.runId === runId &&
@@ -295,7 +338,17 @@ async function usageFor(row: UsageRequest, agent: AgentProfile) {
     return;
   if (attempt.link)
     usage = await withInterruptedUsage(directory, job, attempt, usage);
-  if (!usage) return;
+  if (!usage) {
+    // A verified continuation already proves its interrupted parent ran.
+    if (
+      attempt.link ||
+      (executed &&
+        !notSubmitted &&
+        (await validReceipt(job, attempt.folder, attempt.runId)))
+    )
+      return { runId, provider: job.provider };
+    return;
+  }
   const model = job.model;
   return {
     runId,
@@ -310,6 +363,7 @@ export async function readRuntimeUsage(
   agents: AgentProfile[],
 ) {
   const runs = [];
+  const executed = [];
   let incomplete = false;
   const unique = [...new Map(rows.map((row) => [row.runId, row])).values()];
   for (let i = 0; i < unique.length; i += 6) {
@@ -324,7 +378,11 @@ export async function readRuntimeUsage(
         }
       }),
     );
-    for (const usage of batch) if (usage) runs.push(usage);
+    for (const usage of batch) {
+      if (!usage) continue;
+      if ("input" in usage) runs.push(usage);
+      else executed.push(usage);
+    }
   }
-  return { runs, incomplete };
+  return { runs, incomplete, ...(executed.length && { executed }) };
 }
