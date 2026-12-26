@@ -57,6 +57,7 @@ import {
   moveQueuedRequest,
 } from "../host-worker.js";
 import { collapsedActivity, readActivityPage } from "../activity-history.js";
+import { readRuntimeUsage, validUsageRequests } from "../runtime-usage.js";
 import { readStoredOutput, type StoredOutput } from "../output-transfer.mjs";
 import { retrieveHostOutputs } from "../host-outputs.js";
 import { readExecution, superviseExecution } from "../shared-execution.mjs";
@@ -464,6 +465,13 @@ async function main() {
           : "暂时无法读取设备，请检查远程连接。",
       );
     }
+  });
+
+  app.post("/api/runtime/usage", async (event) => {
+    const body = await readBody<{ runs?: unknown }>(event);
+    if (!validUsageRequests(body?.runs))
+      reject(400, "请选择最多 80 条有效运行记录。");
+    return readRuntimeUsage(body.runs, agents);
   });
 
   app.post("/api/agents", async (event) => {
