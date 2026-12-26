@@ -41,11 +41,11 @@ export class TestConnection {
           if (mode === "windows" || mode === "windows-no-platform")
             return {
               outputDirectory: "C:\\HutianDevice\\output",
-              skillDirectory: "C:\\HutianDevice\\input",
+              inputDirectory: "C:\\HutianDevice\\input",
             };
           return {
             outputDirectory: "/test/output",
-            skillDirectory: "/test/input",
+            inputDirectory: "/test/input",
           };
         }
         if (method === "execute") {

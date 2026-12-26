@@ -5,7 +5,14 @@ import {
   sessionPointerPath,
 } from "./chat-continuity.mjs";
 import { createHash, randomUUID } from "node:crypto";
-import { access, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import {
+  access,
+  mkdir,
+  readFile,
+  writeFile,
+  rm,
+  statfs,
+} from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { loadDotenv } from "c12";
@@ -30,7 +37,8 @@ import {
   sendMessage,
 } from "../src/message.js";
 import { assertPlaintextRoom } from "../src/room.js";
-import { downloadChatFile, type ChatFile } from "./chat-files.js";
+import { stageChatFile, type ChatFile } from "./chat-files.js";
+import { chatFileBytes } from "./chat-media.js";
 import { attachmentHistory } from "./attachment-history.js";
 
 interface Job {
@@ -210,7 +218,9 @@ function executionReason(response: {
   if (error === "image_input_unsupported")
     return "当前执行端未声明图片输入能力，本轮未发送给模型。请选择支持图片的 Harness，并确认设备后台已更新。";
   if (error === "image_input_too_large")
-    return "本次附件超过大小限制：单个最多 8 MiB，合计最多 16 MiB。本轮未提交执行。";
+    return "当前模型的直接图片输入超出限制，请缩小图片或作为文件发送。";
+  if (error === "invalid_attachment" || error === "file_limits_exceeded")
+    return "未通过设备附件校验，请检查原文件和设备可用空间后重试。";
   if (
     error === "acp_update_order_mismatch" ||
     error === "acp_update_identity_mismatch"
@@ -568,6 +578,16 @@ async function exists(path: string) {
   }
 }
 
+// Matrix names are display metadata. Only locally assigned slots are opened
+// by the controller, even for a retry after the original worker exited.
+function attachmentName(name: string) {
+  const clean = name.replace(/[^\p{L}\p{N}_.-]/gu, "_").replace(/\.+$/, "");
+  if (!clean) return "file";
+  const chars = Array.from(clean);
+  if (Buffer.byteLength(clean) <= 200) return clean;
+  return chars.slice(0, 32).join("") + "_" + chars.slice(-16).join("");
+}
+
 export async function runHostRequest(args: {
   event: string;
   room?: string;
@@ -582,7 +602,8 @@ export async function runHostRequest(args: {
 }): Promise<HostResult> {
   let failure = "宿主配置无效，请检查所选助手的私有配置。";
   let release: (() => Promise<void>) | undefined;
-  let inputManifest: string | undefined;
+  let staging: string | undefined;
+  let preparing: { job: Job; jobFile: string } | undefined;
   const signal = args.signal ?? new AbortController().signal;
   try {
     const root = resolve(import.meta.dirname, "..");
@@ -850,41 +871,74 @@ export async function runHostRequest(args: {
         commandArgs.push("--interaction-dir", directory);
         commandArgs.push("--session-key", sessionKey);
         if (Array.isArray(attachments) && attachments.length) {
-          if (attachments.length > 5) throw new Error("ATTACHMENT_LIMIT");
+          preparing = { job, jobFile };
+          const files = attachments as ChatFile[];
           if (
-            attachments.some((file: ChatFile) => file.size > 8 * 1024 * 1024) ||
-            attachments.reduce(
-              (bytes: number, file: ChatFile) => bytes + file.size,
-              0,
-            ) >
-              16 * 1024 * 1024
+            files.length > 20 ||
+            files.some(
+              (file) =>
+                !file ||
+                typeof file.name !== "string" ||
+                !Number.isSafeInteger(file.size) ||
+                file.size < 1 ||
+                file.size > chatFileBytes,
+            )
           )
             throw new HostRequestError(
-              "本次附件超过大小限制：单个最多 8 MiB，合计最多 16 MiB。",
+              "每条消息最多附加 20 份文件，每份不超过 100 MiB。",
             );
-          const files = await Promise.all(
-            (attachments as ChatFile[]).map(async (file, index) => ({
-              path: `attachments/${index}-${file.name.replace(/[^\p{L}\p{N}_.-]/gu, "_")}`,
+          const volume = await statfs(directory);
+          if (
+            files.reduce((bytes, file) => bytes + file.size, 0) +
+              256 * 1024 ** 2 >
+            volume.bavail * volume.bsize
+          )
+            throw new HostRequestError(
+              "工作台暂存空间不足，请清理空间后重新发送。",
+            );
+          // The controller takes ownership by renaming this directory.
+          // A disconnected worker can only remove its unclaimed files.
+          const folder = resolve(directory, "incoming-files");
+          await mkdir(folder, { mode: 0o700 });
+          staging = folder;
+          failure = "无法读取或校验本条消息的附件，本次请求未提交执行。";
+          const inputs = [];
+          for (const [index, file] of files.entries()) {
+            signal.throwIfAborted();
+            args.onProgress?.(`正在接收附件 ${index + 1}/${files.length}。`);
+            await stageChatFile(
+              agent,
+              file,
+              resolve(folder, String(index)),
+              signal,
+            );
+            inputs.push({
+              path: `attachments/${index}-${attachmentName(file.name)}`,
               mediaType: file.mime,
-              contentBase64: (await downloadChatFile(agent, file)).toString(
-                "base64",
-              ),
-            })),
-          );
+              size: file.size,
+              sha256: file.sha256,
+            });
+          }
+          signal.throwIfAborted();
+          const first = inputs[0]!;
           if (
             historyMode === "direct" &&
             args.context?.directHistory === "followup" &&
-            files.length === 1 &&
-            files[0]?.mediaType.startsWith("image/")
+            inputs.length === 1 &&
+            first.size <= 8 * 1024 ** 2 &&
+            first.mediaType.startsWith("image/")
           )
-            followupImage = Buffer.from(files[0].contentBase64, "base64");
-          const manifest = resolve(directory, "input-files.json");
-          await writeFile(manifest, JSON.stringify(files), {
+            followupImage = await readFile(resolve(folder, "0"));
+          const manifest = resolve(folder, "manifest.json");
+          await writeFile(manifest, JSON.stringify(inputs), {
             mode: 0o600,
             flag: "wx",
           });
-          inputManifest = manifest;
-          commandArgs.push("--files-manifest", manifest);
+          commandArgs.push(
+            "--files-manifest",
+            resolve(directory, "input-files", "manifest.json"),
+          );
+          failure = "设备运行尚未确认完成，回执已保留；再次操作只查询原运行。";
         }
       }
       if (!returning) {
@@ -1080,6 +1134,8 @@ export async function runHostRequest(args: {
         await writeFileAtomic(savedArgs, JSON.stringify(commandArgs), {
           mode: 0o600,
         });
+      // After dispatch an interrupted connection cannot prove non-admission.
+      if (directBridge) preparing = undefined;
       const execution =
         action === "status"
           ? await observeJob(
@@ -1295,13 +1351,26 @@ export async function runHostRequest(args: {
       replyEventId: sent.event_id,
       resumed: returning,
     };
-  } catch {
+  } catch (error) {
+    if (preparing) {
+      const { job, jobFile } = preparing;
+      job.deliveryError = signal.aborted
+        ? "附件准备已停止，本次请求未提交执行。"
+        : error instanceof HostRequestError
+          ? error.message
+          : "附件准备失败，本次请求未提交执行。请核对附件后重新发送。";
+      await writeFileAtomic(jobFile, JSON.stringify(job) + "\n", {
+        mode: 0o600,
+      });
+      return { state: "failed", runId: job.runId, reason: job.deliveryError };
+    }
+    if (error instanceof HostRequestError && !signal.aborted) throw error;
     throw new HostRequestError(
       signal.aborted ? "已停止观察，未确认取消原运行；请查询原回执。" : failure,
     );
   } finally {
-    // Only this invocation's staging file; Matrix originals and prior jobs remain.
-    if (inputManifest) await rm(inputManifest, { force: true }).catch(() => {});
+    if (staging)
+      await rm(staging, { recursive: true, force: true }).catch(() => {});
     await release?.();
   }
 }

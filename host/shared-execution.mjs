@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import lockfile from "proper-lockfile";
 import { startController } from "@hutian-device/agent-net/controller";
 import { runExecution } from "./execution-runtime.mjs";
+import { recoverInputFiles } from "./input-files.mjs";
 import { collectOutputs, outputReferences } from "./output-transfer.mjs";
 import { runtimeInventory } from "./runtime-inventory.mjs";
 
@@ -245,6 +246,7 @@ async function ownConnection() {
     stale: 10000,
     update: 2000,
   });
+  await recoverInputFiles(directory);
   const shared = await startController(resolve(directory, "agent-net"), {
     port: Number(process.env.HUTIAN_AGENT_NET_PORT || 3358),
     address: process.env.HUTIAN_AGENT_NET_URL,

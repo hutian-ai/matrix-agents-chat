@@ -57,9 +57,9 @@ import {
   moveQueuedRequest,
 } from "../host-worker.js";
 import { collapsedActivity, readActivityPage } from "../activity-history.js";
-import { readRuntimeUsage, validUsageRequests } from "../runtime-usage.js";
 import { readStoredOutput, type StoredOutput } from "../output-transfer.mjs";
 import { retrieveHostOutputs } from "../host-outputs.js";
+import { readRuntimeUsage, validUsageRequests } from "../runtime-usage.js";
 import { readExecution, superviseExecution } from "../shared-execution.mjs";
 import {
   readHostActivity,
@@ -73,9 +73,10 @@ import {
   type AgentProfile,
 } from "../agents.js";
 import {
+  prepareChatFiles,
   uploadChatFile,
   uploadedChatFiles,
-  downloadChatFile,
+  readChatFile,
   type ChatFile,
 } from "../chat-files.js";
 
@@ -1719,23 +1720,16 @@ async function main() {
     if (
       body.uploadIds !== undefined &&
       (!Array.isArray(body.uploadIds) ||
-        body.uploadIds.length > 5 ||
+        body.uploadIds.length > 20 ||
         body.uploadIds.some((id) => typeof id !== "string"))
     )
-      reject(400, "每条消息最多附加五份文件。");
+      reject(400, "每条消息最多附加 20 份文件。");
     const attachments = await uploadedChatFiles(
       human,
       (body.uploadIds ?? []) as string[],
       roomId,
       body.threadRootId,
-    ).catch((err: unknown) =>
-      reject(
-        400,
-        err instanceof Error && err.message === "attachment_limit"
-          ? "每条消息的附件合计不能超过 16 MiB。"
-          : "附件不可用，请在当前会话重新选择文件。",
-      ),
-    );
+    ).catch(() => reject(400, "附件不可用，请在当前会话重新选择文件。"));
     // sendMessage checks encryption immediately before the write.
     const sent = await sendMessage(human, {
       roomId,
@@ -2344,36 +2338,59 @@ async function main() {
           body.threadRootId.length > 500)) ||
       typeof body.name !== "string" ||
       typeof body.mime !== "string" ||
+      typeof body.size !== "number" ||
+      typeof body.offset !== "number" ||
+      (body.id !== undefined && typeof body.id !== "string") ||
       typeof body.contentBase64 !== "string"
     )
       reject(400, "文件格式有误。");
     try {
-      const { id } = await uploadChatFile(human, {
-        roomId,
-        ...(body.threadRootId ? { threadRootId: body.threadRootId } : {}),
-        name: body.name,
-        mime: body.mime,
-        contentBase64: body.contentBase64,
-      });
-      return { id };
+      return await uploadChatFile(
+        human,
+        {
+          roomId,
+          ...(body.threadRootId ? { threadRootId: body.threadRootId } : {}),
+          ...(body.id !== undefined ? { id: body.id } : {}),
+          name: body.name,
+          mime: body.mime,
+          offset: body.offset,
+          size: body.size,
+          contentBase64: body.contentBase64,
+        },
+        event.req.signal,
+      );
     } catch {
-      reject(400, "上传未完成，请检查文件名称和大小。");
+      reject(400, "上传未完成。单份文件最多 100 MiB，请重新上传。");
     }
   });
   app.get("/api/input", async (event) => {
     const q = new URL(event.req.url).searchParams;
     const roomId = await requireRoom(q.get("roomId"));
-    const source = await human.fetchRoomEvent(roomId, q.get("eventId") ?? "");
+    const eventId = q.get("eventId");
+    const offset = q.get("offset") ?? "0";
+    if (
+      !eventId?.startsWith("$") ||
+      eventId.length > 500 ||
+      !/^\d+$/.test(offset)
+    )
+      reject(400, "请选择原消息和有效的文件位置。");
+    const source = await human
+      .fetchRoomEvent(roomId, eventId)
+      .catch(roomAccessError);
+    if (
+      source.event_id !== eventId ||
+      (source.room_id && source.room_id !== roomId) ||
+      source.type !== EventType.RoomMessage ||
+      source.content?.msgtype !== MsgType.Text
+    )
+      reject(404, "原消息不可读取。");
     const files = source.content?.["org.hutian.agents-chat.attachments"];
     const file = Array.isArray(files)
-      ? files.find((f: ChatFile) => f.id === q.get("id"))
+      ? files.find((f: ChatFile) => f?.id === q.get("id"))
       : null;
     if (!file) reject(404, "当前消息没有这份附件。");
     try {
-      return {
-        ...file,
-        contentBase64: (await downloadChatFile(human, file)).toString("base64"),
-      };
+      return await readChatFile(human, file, roomId, eventId, Number(offset));
     } catch {
       reject(404, "原附件当前不可读取。");
     }
@@ -2573,6 +2590,9 @@ async function main() {
     trustProxy: false,
   });
   await server.ready();
+  void prepareChatFiles().catch(() => {
+    console.warn("暂存附件清理失败，使用附件时将重试。");
+  });
   const closeExecution = superviseExecution();
   console.log(`聊天室已就绪：${origin}`);
   let closing = false;

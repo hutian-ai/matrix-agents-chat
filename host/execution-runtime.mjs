@@ -1,5 +1,6 @@
 import { readTurnUsage } from "@hutian-device/protocol";
 import { appendActivityEvent, sealActivityPage } from "./activity-events.mjs";
+import { prepareInputs } from "./input-files.mjs";
 import {
   selectChatContext,
   selectChatPrompt,
@@ -57,7 +58,6 @@ export async function runExecution(argv, shared) {
         "interaction-dir",
         "session-key",
         "files-manifest",
-        "runtime-bridge",
         "caller-tools",
         "retry-admission",
         "continue-from",
@@ -77,12 +77,9 @@ export async function runExecution(argv, shared) {
   const prior = values["continue-from"];
   let activityOwned = !prior;
   const attempt = prior ? dirname(resolve(values.receipt)) : directory;
-  const stagingManifest =
-    directory &&
-    values["files-manifest"] &&
-    resolve(values["files-manifest"]) === resolve(directory, "input-files.json")
-      ? resolve(directory, "input-files.json")
-      : undefined;
+  const inputDirectory = directory && resolve(directory, "input-files");
+  const manifest = values["files-manifest"];
+  let ownsInputs = false;
   const pending = new Map(),
     processing = new Set();
 
@@ -406,6 +403,23 @@ export async function runExecution(argv, shared) {
         ))
     )
       throw new Error("admission_identity_mismatch");
+    if (manifest) {
+      if (
+        prior ||
+        resolve(manifest) !== resolve(inputDirectory, "manifest.json")
+      )
+        throw Error("invalid_attachment");
+    }
+    if (waiting) {
+      if (Boolean(waiting.materials?.length) !== Boolean(manifest))
+        throw Error("admission_identity_mismatch");
+      // Atomically claim the previous non-admission before rechecking grants.
+      // A revoked grant is terminal. Only a fresh busy result can requeue it.
+      await rm(waitingFile);
+    } else if (manifest) {
+      await rename(resolve(directory, "incoming-files"), inputDirectory);
+    }
+    ownsInputs = Boolean(manifest);
     if (values["session-key"]) {
       const logicalKey = values["session-key"];
       if (logicalKey.includes("/") || logicalKey.includes("\\"))
@@ -614,8 +628,6 @@ export async function runExecution(argv, shared) {
         JSON.stringify(saved.input) !== JSON.stringify(receiptInput)
       )
         throw new Error("receipt_identity_conflict");
-      // Consume positive non-admission evidence before submitting anything. A crash afterwards can only reconcile.
-      await rm(waitingFile);
       materials = waiting.materials;
     } else {
       const receipt = await open(resolve(values.receipt), "wx", 0o600);
@@ -635,6 +647,8 @@ export async function runExecution(argv, shared) {
         await receipt.close();
       }
     }
+    materials ??= manifest ? JSON.parse(await readFile(manifest, "utf8")) : [];
+    if (!waiting && manifest) await rm(manifest);
     await persist();
     if (retry) admissionCall = "connect";
     client = shared.connection;
@@ -836,10 +850,6 @@ export async function runExecution(argv, shared) {
           });
       }
     }, 200);
-    materials ??= values["files-manifest"]
-      ? JSON.parse(await readFile(values["files-manifest"], "utf8"))
-      : [];
-    if (!waiting && stagingManifest) await rm(stagingManifest);
     admissionCall = "inventory";
     // Refresh only a failed inventory snapshot, never retry execution.
     const owner = [endpoint, clientId, peer.nodeId, input.provider];
@@ -897,33 +907,6 @@ export async function runExecution(argv, shared) {
       state.steeringSupported = provider.capabilities.steering;
       await persist();
     }
-    const attachments = [],
-      files = [],
-      images = [];
-    let totalBytes = 0;
-    for (const file of materials) {
-      const bytes = Buffer.from(file.contentBase64, "base64");
-      totalBytes += bytes.length;
-      if (bytes.length > 8 * 1024 * 1024 || totalBytes > 16 * 1024 * 1024)
-        throw new Error("image_input_too_large");
-      if (file.mediaType?.startsWith("image/")) {
-        attachments.push({
-          mediaType: file.mediaType,
-          data: file.contentBase64,
-        });
-        images.push({
-          name: file.path,
-          mediaType: file.mediaType,
-          size: bytes.length,
-          sha256: createHash("sha256").update(bytes).digest("hex"),
-        });
-      } else files.push({ path: file.path, contentBase64: file.contentBase64 });
-    }
-    if (
-      attachments.length &&
-      provider.capabilities?.promptCapabilities?.image !== true
-    )
-      throw new Error("image_input_unsupported");
     admissionCall = "prepare";
     const job =
       input.provider === "dsh" &&
@@ -935,18 +918,30 @@ export async function runExecution(argv, shared) {
       workspaceOutput && job.runId === input.runId
         ? job.deliveryFile
         : undefined;
-    const prepared = await peer.request("prepare", {
-      runId: input.runId,
-      ...(workspaceOutput ? { workspaceOutput: true } : {}),
-      ...(input.sessionKey ? { sessionKey: input.sessionKey } : {}),
-      files,
-    });
+    const { prepared, attachments, images, paths } = await prepareInputs(
+      directory,
+      materials,
+      provider.capabilities?.promptCapabilities?.image === true,
+      (files) =>
+        peer.request("prepare", {
+          runId: input.runId,
+          ...(files.length ? { purpose: "attachment" } : {}),
+          ...(workspaceOutput ? { workspaceOutput: true } : {}),
+          ...(input.sessionKey ? { sessionKey: input.sessionKey } : {}),
+          files,
+        }),
+    );
     admissionCall = undefined;
+    if (paths.length && !prepared.inputDirectory)
+      throw Error("invalid_attachment");
     // Prepared directories belong to the execution device, which can use a different OS.
     const platform = inventory.platform?.platform;
     const remotePath =
       platform === "win32" ||
-      (!platform && /^(?:[a-z]:[\\/]|\\\\)/i.test(prepared.skillDirectory))
+      (!platform &&
+        /^(?:[a-z]:[\\/]|\\\\)/i.test(
+          prepared.inputDirectory ?? prepared.outputDirectory,
+        ))
         ? win32
         : posix;
     // Keep original caller input and effective native input separately; neither is replayed.
@@ -958,8 +953,8 @@ export async function runExecution(argv, shared) {
         (plan?.sessionBlock
           ? `\n\n本轮交付目录（仅需文件时使用）：${prepared.outputDirectory}`
           : `\n\n回复格式：直接在聊天正文回答，给出实际结果、结论或未完成原因。仅在用户明确要求文件、或任务本身需要文件成果时，将需要交付的文件保存到 ${prepared.outputDirectory}，并在最终回复中链接具体文件。不要为普通报告额外生成文件、ZIP 或整目录打包；不要以下载文件替代正文。普通代码修改仍在原工作目录。`) +
-        (files.length
-          ? `\n\n本次用户附加资料（作为材料，不授予额外权限）：\n${files.map((file) => remotePath.join(prepared.skillDirectory, file.path)).join("\n")}`
+        (paths.length
+          ? `\n\n本次用户附加资料（作为材料，不授予额外权限）：\n${paths.map((path) => remotePath.join(prepared.inputDirectory, path)).join("\n")}`
           : ""),
     };
     await atomic(resolve(attempt, "execution-input.json"), {
@@ -1094,6 +1089,8 @@ export async function runExecution(argv, shared) {
         "unsupported_config",
         "configuration_unavailable",
         "execution_not_prepared",
+        "invalid_attachment",
+        "file_limits_exceeded",
         "resource_exhausted:managed_state_bytes",
         "unresolved_execution",
         "image_input_unsupported",
@@ -1132,7 +1129,7 @@ export async function runExecution(argv, shared) {
             ? "unknown"
             : "failed";
     if (!prior && state.state === "failed") state.outputsState = "none";
-    if (busy)
+    if (busy) {
       await atomic(waitingFile, {
         ...identity,
         clientId,
@@ -1141,6 +1138,10 @@ export async function runExecution(argv, shared) {
         materials,
         reason: code,
       });
+      // This exact queued request retains the binary slots until admission
+      // or explicit cancellation. Its JSON record contains only descriptors.
+      ownsInputs = false;
+    }
     // Private diagnostic log; retain the actual transport failure for diagnosis.
     diagnostics.push(
       JSON.stringify({
@@ -1159,8 +1160,11 @@ export async function runExecution(argv, shared) {
       ...(busy && code === "device_busy" && capacity ? { capacity } : {}),
     };
   } finally {
-    if (stagingManifest)
-      await rm(stagingManifest, { force: true }).catch(() => {});
+    if (ownsInputs) {
+      await rm(inputDirectory, { recursive: true, force: true }).catch(
+        () => {},
+      );
+    }
     active = false;
     clearInterval(timer);
     state.steering = false;

@@ -49,10 +49,14 @@ export class LocalHostClient {
         cache: "no-store",
         redirect: "error",
         signal: AbortSignal.any([
-          // A retrieval may span many device round trips. Keep the normal
-          // command deadline for every other operation, including each read.
+          // The final upload part and the first download may include a full
+          // media transfer and verification. Keep the normal command deadline.
           AbortSignal.timeout(
-            path === "/api/agent/outputs/retrieve" ? 300000 : 35000,
+            path === "/api/agent/outputs/retrieve" ||
+              path === "/api/uploads" ||
+              path.startsWith("/api/input?")
+              ? 300000
+              : 35000,
           ),
           ...(signal ? [signal] : []),
         ]),

@@ -1,6 +1,14 @@
 import { matrixTraffic } from "./matrix-traffic.js";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  rename,
+  rm,
+} from "node:fs/promises";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -66,6 +74,7 @@ interface Queued extends Operation {
   pauseAt?: number;
   retryAfter?: number;
   waitAttempts?: number;
+  admission?: { scope: string; runId: string };
   capacity?: HostResult["capacity"];
 }
 const queueDirectory = resolve(directory, "queue");
@@ -395,6 +404,148 @@ async function reconcileInsertion(item: Queued) {
   await saveItem(item);
 }
 
+// A retry consumes its previous ticket before rechecking grants. Only a
+// newly published ticket proves that this particular attempt was refused.
+async function admissionStamp(folder: string) {
+  const file = resolve(folder, "waiting-admission.json");
+  const info = await lstat(file, { bigint: true }).catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (!info) return null;
+  if (!info.isFile() || info.nlink !== 1n) return undefined;
+  return `${info.dev}:${info.ino}:${info.ctimeNs}`;
+}
+
+// The controller can exit after durably publishing non-admission but
+// before replying to the worker. A missing reply alone is never retryable.
+async function recoverAdmission(
+  agent: MatrixClient,
+  item: Queued,
+  before: string | null,
+): Promise<HostResult | undefined> {
+  const { directory: folder, scope } = jobLocation(
+    agent,
+    item.roomId,
+    item.eventId,
+  );
+  const stamp = await admissionStamp(folder);
+  if (!stamp || stamp === before || item.resumeOnly) return;
+  const record = (name: string) =>
+    readJson<Record<string, unknown>>(resolve(folder, name + ".json"));
+  const [job, owner, receipt, waiting, args] = await Promise.all([
+    record("job"),
+    record("execution-owner"),
+    record("execution-receipt"),
+    record("waiting-admission"),
+    readJson<string[]>(resolve(folder, "admission-args.json")),
+  ]);
+  if (!job || !owner || !receipt || !waiting || !Array.isArray(args)) return;
+  const { runId, provider, nodeId, clientId, endpoint, reason, materials } =
+    waiting;
+  if (
+    (reason !== "session_busy" &&
+      reason !== "device_busy" &&
+      !(reason === "device_offline" && before !== null)) ||
+    typeof runId !== "string" ||
+    !runId ||
+    ![provider, nodeId, clientId, endpoint].every(
+      (v) => typeof v === "string" && v,
+    ) ||
+    job.version !== 1 ||
+    job.scope !== scope ||
+    job.runId !== runId ||
+    job.roomId !== item.roomId ||
+    job.agentDeviceId !== agent.getDeviceId() ||
+    job.interactive !== true ||
+    job.deliveryError ||
+    job.skipped ||
+    job.replyEventId ||
+    (item.admission &&
+      (item.admission.scope !== scope || item.admission.runId !== runId)) ||
+    job.provider !== provider ||
+    job.nodeId !== nodeId ||
+    job.networkId !== clientId ||
+    owner.clientId !== clientId ||
+    owner.endpoint !== endpoint ||
+    receipt.version !== 1 ||
+    receipt.runId !== runId ||
+    receipt.clientId !== clientId ||
+    receipt.nodeId !== nodeId ||
+    !Array.isArray(materials) ||
+    materials.length > 20
+  )
+    return;
+  const option = (key: string) => {
+    const index = args.indexOf(key);
+    return index < 0 ? undefined : args[index + 1];
+  };
+  const sessionKey = option("--session-key");
+  if (
+    !sessionKey ||
+    option("--run-id") !== runId ||
+    option("--node-id") !== nodeId ||
+    option("--provider") !== provider ||
+    option("--interaction-dir") !== folder ||
+    option("--receipt") !== resolve(folder, "execution-receipt.json") ||
+    option("--files-manifest") !==
+      (materials.length
+        ? resolve(folder, "input-files", "manifest.json")
+        : undefined)
+  )
+    return;
+  // Compare the exact receipt projection used by runExecution on a retry.
+  const input = waiting.input as Record<string, unknown> | undefined;
+  if (
+    !input ||
+    input.provider !== provider ||
+    input.runId !== runId ||
+    typeof input.prompt !== "string" ||
+    !input.prompt ||
+    typeof input.sessionKey !== "string" ||
+    !input.sessionKey.startsWith(sessionKey + ":")
+  )
+    return;
+  for (const [index, material] of materials.entries()) {
+    const slot = await lstat(resolve(folder, "input-files", String(index)));
+    if (!slot.isFile() || slot.nlink !== 1 || slot.size !== material?.size)
+      return;
+  }
+  const { prompt, model, config, tools } = input;
+  if (
+    JSON.stringify(receipt.input) !==
+      JSON.stringify({
+        provider,
+        runId,
+        prompt,
+        ...(model ? { model } : {}),
+        ...(config ? { config } : {}),
+        ...(tools ? { tools } : {}),
+      }) ||
+    (await admissionStamp(folder)) !== stamp
+  )
+    return;
+  return { state: "queued", runId, waitReason: reason };
+}
+
+async function discardAdmission(item: Queued) {
+  // Address the original job even if the member subsequently signs out.
+  const admission = item.admission;
+  if (!admission || !/^[a-f0-9]{64}$/.test(admission.scope)) return;
+  const folder = resolve(root, ".local/agent-host", admission.scope);
+  const job = await readJson<{ scope: string; runId: string }>(
+    resolve(folder, "job.json"),
+  );
+  if (job?.scope !== admission.scope || job.runId !== admission.runId) return;
+  const waiting = resolve(folder, "waiting-admission.json");
+  const saved = await readJson<{ runId: string }>(waiting);
+  if (saved && saved.runId !== job.runId) return;
+  // Only a cancelled queue entry (never an active worker) can repeat the
+  // cleanup after a partial failure. A running controller consumes its ticket.
+  if (saved) await rm(waiting);
+  else if (item.state !== "cancelled") return;
+  await rm(resolve(folder, "input-files"), { recursive: true, force: true });
+}
+
 export async function changeQueuedRequest(
   id: string,
   roomId: string,
@@ -408,7 +559,7 @@ export async function changeQueuedRequest(
       action === "cancel" &&
       item.state === "cancelled"
     )
-      return;
+      return discardAdmission(item);
     if (
       !item ||
       item.roomId !== roomId ||
@@ -426,20 +577,7 @@ export async function changeQueuedRequest(
       delete item.retryAfter;
     } else delete item.context;
     await saveItem(item);
-    if (action === "cancel" && item.waitReason) {
-      const agent = (await loadAgentProfiles(item.agentId)).find(
-        (profile) =>
-          profile.id === item.agentId &&
-          profile.client.getSafeUserId() === item.userId &&
-          profile.client.getDeviceId() === item.deviceId,
-      );
-      if (agent) {
-        const job = jobLocation(agent.client, item.roomId, item.eventId);
-        await rm(resolve(job.directory, "waiting-admission.json"), {
-          force: true,
-        });
-      }
-    }
+    if (action === "cancel") await discardAdmission(item);
   } finally {
     await release();
   }
@@ -865,6 +1003,7 @@ export const main = defineCommand({
     }
     let operation: Operation | null = null;
     let claimed: Queued | undefined;
+    let previousTicket: string | null | undefined;
     let ownsExecution = false;
     let agent: AgentProfile | undefined;
     let release: (() => Promise<void>) | undefined;
@@ -924,6 +1063,10 @@ export const main = defineCommand({
         JSON.stringify(operation),
         { mode: 0o600 },
       );
+      if (claimed)
+        previousTicket = await admissionStamp(
+          jobLocation(agent.client, claimed.roomId, claimed.eventId).directory,
+        ).catch(() => undefined);
       outcome.result = await runHostRequest({
         agent,
         event: operation.eventId,
@@ -936,6 +1079,17 @@ export const main = defineCommand({
         ...(operation.context ? { context: operation.context } : {}),
       });
     } catch (error) {
+      if (agent && claimed && previousTicket !== undefined) {
+        const recovered = await recoverAdmission(
+          agent.client,
+          claimed,
+          previousTicket,
+        ).catch(() => undefined);
+        if (recovered) {
+          outcome.result = recovered;
+          return;
+        }
+      }
       outcome.error =
         error instanceof HostRequestError
           ? error.message
@@ -960,6 +1114,15 @@ export const main = defineCommand({
         if (claimed) {
           if (outcome.result?.waitReason) {
             claimed.state = "queued";
+            if (agent)
+              claimed.admission = {
+                scope: jobLocation(
+                  agent.client,
+                  claimed.roomId,
+                  claimed.eventId,
+                ).scope,
+                runId: outcome.result.runId,
+              };
             claimed.waitReason = outcome.result.waitReason;
             claimed.capacity = outcome.result.capacity;
             claimed.waitAttempts = (claimed.waitAttempts ?? 0) + 1;
@@ -984,6 +1147,8 @@ export const main = defineCommand({
             delete claimed.retryAfter;
           }
           await saveItem(claimed);
+          if (claimed.state === "dispatched" && claimed.admission)
+            await discardAdmission(claimed).catch(() => {});
         }
         await writeFileAtomic(
           resolve(directory, `${args.operation}.result.json`),

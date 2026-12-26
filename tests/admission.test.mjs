@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 
 const script = fileURLToPath(
@@ -16,13 +16,23 @@ async function fixture(t) {
   await mkdir(root);
   t.after(() => rm(parent, { recursive: true, force: true }));
   const prompt = join(root, "prompt"),
-    manifest = join(root, "input-files.json"),
+    slots = join(root, "incoming-files"),
+    manifest = join(slots, "manifest.json"),
     receipt = join(root, "receipt"),
     trace = join(root, "calls");
+  await mkdir(slots);
   const input = [
-    { path: "test.txt", mediaType: "text/plain", contentBase64: "YQ==" },
-    { path: "pixel.png", mediaType: "image/png", contentBase64: "Yg==" },
-  ];
+    { path: "test.txt", mediaType: "text/plain" },
+    { path: "pixel.png", mediaType: "image/png" },
+  ].map((file, index) => ({
+    ...file,
+    size: 1,
+    sha256: createHash("sha256")
+      .update(index ? "b" : "a")
+      .digest("hex"),
+  }));
+  await writeFile(join(slots, "0"), "a");
+  await writeFile(join(slots, "1"), "b");
   await writeFile(prompt, "original question");
   await writeFile(manifest, JSON.stringify(input));
   await writeFile(
@@ -52,7 +62,7 @@ async function fixture(t) {
     "--model",
     "test-model",
     "--files-manifest",
-    manifest,
+    join(root, "input-files", "manifest.json"),
   ];
   return {
     root,
@@ -188,7 +198,12 @@ for (const mode of [
     const preparations = calls.filter((c) => c.method === "prepare");
     for (const c of preparations)
       assert.deepEqual(c.input, preparations[0].input);
-    assert.equal(preparations[0].input.files[0].contentBase64, "YQ==");
+    assert.equal(
+      preparations[0].input.files[0].sha256,
+      createHash("sha256").update("a").digest("hex"),
+    );
+    assert.equal(preparations[0].input.purpose, "attachment");
+    assert.equal(preparations[0].input.files[0].contentBase64, undefined);
   });
 
 test("an uncertain retry cannot grant another attempt", async (t) => {
@@ -237,5 +252,7 @@ test("P01 rechecks the scoped catalog after waiting and before submitting", asyn
   assert.equal(refused.submission, "not_submitted");
   assert.equal(refused.runId, waiting.runId);
   assert.equal(refused.error, "caller_grant_unavailable");
+  for (const path of ["waiting-admission.json", "input-files/0"])
+    await assert.rejects(readFile(join(f.root, path)), { code: "ENOENT" });
   assert.equal(await readFile(f.trace, "utf8"), before);
 });
