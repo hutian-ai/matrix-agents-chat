@@ -1,5 +1,8 @@
 import { EventType, MsgType, type MatrixClient } from "matrix-js-sdk";
-import { groupHistoryRequest } from "../../src/group-history-request.js";
+import {
+  groupHistoryRequest,
+  groupHistorySubject,
+} from "../../src/group-history-request.js";
 import { readHistory } from "../../src/message.js";
 import { isRoomArchived, parentRoomField } from "../../src/room.js";
 
@@ -10,7 +13,11 @@ function calendarFilter(
   before: number,
   timeZone?: string,
 ) {
-  if (!intent.date) return () => true;
+  if (!intent.date)
+    return {
+      since: intent.duration ? Math.max(0, before - intent.duration) : 0,
+      until: before,
+    };
   if (!timeZone) throw Error("missing time zone");
   const format = new Intl.DateTimeFormat("en-US", {
     timeZone,
@@ -58,23 +65,33 @@ function calendarFilter(
     expected = date.getTime() / 86_400_000;
   }
   if (expected > now.day) throw Error("future date");
-  return (timestamp: number) => {
-    const { day, hour } = local(timestamp);
-    if (day !== expected) return false;
-    switch (intent.time) {
-      case "凌晨":
-        return hour < 6;
-      case "早上":
-      case "上午":
-        return hour >= 6 && hour < 12;
-      case "下午":
-        return hour >= 12 && hour < 18;
-      case "晚上":
-        return hour >= 18;
-      default:
-        return true;
+  // Convert local calendar boundaries to UTC just once. Search in actual
+  // instants rather than subtracting 24 hours across clock changes.
+  const firstHour = (hour: number) => {
+    const target = expected * 24 + hour;
+    let start = (expected - 1) * 86_400_000;
+    let end = (expected + 2) * 86_400_000;
+    while (start < end) {
+      const mid = Math.floor((start + end) / 2);
+      const value = local(mid);
+      if (value.day * 24 + value.hour < target) start = mid + 1;
+      else end = mid;
     }
+    return start;
   };
+  const hours = new Map<string, readonly [number, number]>([
+    ["凌晨", [0, 6]],
+    ["早上", [6, 12]],
+    ["上午", [6, 12]],
+    ["下午", [12, 18]],
+    ["晚上", [18, 24]],
+  ] as const);
+  const window = intent.time ? hours.get(intent.time) : ([0, 24] as const);
+  if (!window) throw Error("invalid time");
+  const since = firstHour(window[0]);
+  const until = Math.min(before, firstHour(window[1]));
+  if (since < 0 || since >= until) throw Error("empty range");
+  return { since, until };
 }
 
 // A name inside a longer name is not an address. Unrecognized boundaries
@@ -92,24 +109,31 @@ function namesGroup(text: string, name: string) {
   );
 }
 
-// Selection comes from the human's Matrix message. Neither a model-supplied
-// room ID nor membership on just one side can select a source.
-export async function sharedGroupHistory(
+// The original DM selects one source before the turn can queue. The model
+// cannot supply a source. Unknown modifiers must never become "all recent".
+type Request = { text: string; before: number };
+export type GroupSource = {
+  roomId: string;
+  before: number;
+  since: number;
+  until: number;
+  timeZone: string;
+};
+async function selectGroup(
   human: MatrixClient,
   member: MatrixClient,
-  request: { text: string; before: number },
-  filter: { since?: number; until?: number; query?: string; timeZone?: string },
+  request: Request,
+  timeZone: string,
 ) {
   const intent = groupHistoryRequest(request.text);
-  const empty = { messages: [], nextCursor: null, origin: "group" };
-  if (!request.before || !intent)
-    return { ...empty, note: "请在私聊中明确说明要核对的群聊。" };
+  if (!intent || !Number.isSafeInteger(request.before) || request.before <= 0)
+    return;
   const { text, subject, quoted, generic } = intent;
-  let withinDay: (time: number) => boolean;
+  let interval: ReturnType<typeof calendarFilter>;
   try {
-    withinDay = calendarFilter(intent, request.before, filter.timeZone);
+    interval = calendarFilter(intent, request.before, timeZone);
   } catch {
-    return { ...empty, note: "无法确认查询日期或时区，请用户指定完整日期。" };
+    return;
   }
   const [mine, theirs] = await Promise.all([
     human.getJoinedRooms(),
@@ -145,20 +169,76 @@ export async function sharedGroupHistory(
     : generic && !groups.some((g) => text.includes(g.name))
       ? groups.filter((g) => joined.has(g.id))
       : [];
-  if (ambiguous || candidates.length !== 1 || !joined.has(candidates[0]!.id)) {
+  if (ambiguous || candidates.length !== 1 || !joined.has(candidates[0]!.id))
+    return;
+  const group = candidates[0]!;
+  // Account for the complete scope around the resolved name. In particular,
+  // a modifier that was not understood as a date, time or range stops here.
+  const target = quoted.length ? "◇" : group.name;
+  if (
+    !generic &&
+    !["群", "group"].some((label) =>
+      groupHistorySubject(subject.replace(target, label)),
+    )
+  )
+    return;
+  const scope: GroupSource = {
+    roomId: group.id,
+    before: request.before,
+    ...interval,
+    timeZone,
+  };
+  return { group, scope };
+}
+
+export async function bindGroupSource(
+  human: MatrixClient,
+  member: MatrixClient,
+  request: Request,
+  timeZone?: string,
+) {
+  const zone = timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (typeof zone !== "string" || !zone || zone.length > 100) return;
+  return (await selectGroup(human, member, request, zone))?.scope;
+}
+
+export async function sharedGroupHistory(
+  human: MatrixClient,
+  member: MatrixClient,
+  request: Request,
+  filter: {
+    since?: number;
+    until?: number;
+    query?: string;
+    groupSource?: GroupSource;
+  },
+) {
+  const empty = { messages: [], nextCursor: null, origin: "group" };
+  const original = filter.groupSource;
+  const selected =
+    original && typeof original.timeZone === "string" && original.timeZone
+      ? await selectGroup(human, member, request, original.timeZone)
+      : undefined;
+  if (
+    !selected ||
+    !original ||
+    selected.scope.roomId !== original.roomId ||
+    selected.scope.before !== original.before ||
+    selected.scope.since !== original.since ||
+    selected.scope.until !== original.until
+  )
     return {
       ...empty,
-      note: "无法唯一确定双方都可见的群聊。请用户用「完整群名」指定，不要猜测或转查其他来源。",
+      note: "群聊或时间范围无法核实，请用户重新指定群名和时间，不要改查其他来源。",
     };
-  }
-  const group = candidates[0]!;
+  const { group, scope } = selected;
   const read = (client: MatrixClient) =>
     readHistory(client, { roomId: group.id, limit: 100 });
   const [viewer, agent] = await Promise.all([read(human), read(member)]);
   const visible = new Map(viewer.events.map((e) => [e.event_id, e]));
   const query = filter.query?.trim().toLowerCase();
-  const since = filter.since ?? 0;
-  const until = Math.min(filter.until ?? request.before, request.before);
+  const since = Math.max(scope.since, filter.since ?? 0);
+  const until = Math.min(filter.until ?? scope.until, scope.until);
   const matches = agent.events.filter((e) => {
     const other = visible.get(e.event_id);
     return (
@@ -168,7 +248,6 @@ export async function sharedGroupHistory(
       e.content["m.relates_to"]?.rel_type !== "m.replace" &&
       e.origin_server_ts >= since &&
       e.origin_server_ts < until &&
-      withinDay(e.origin_server_ts) &&
       other?.content.body === e.content.body &&
       other.sender === e.sender &&
       other.origin_server_ts === e.origin_server_ts &&
@@ -187,6 +266,7 @@ export async function sharedGroupHistory(
     return { ...empty, note: "群名或成员关系已变化，请停止引用。" };
   return {
     ...empty,
+    sourceRoomId: group.id,
     group: group.name,
     messages: matches
       .slice(0, 12)

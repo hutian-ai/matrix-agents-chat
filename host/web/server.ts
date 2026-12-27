@@ -4,7 +4,11 @@ import { roomDirectory, type DirectoryRoom } from "./room-directory.js";
 import { groupTopics, previewText, supportsTopics } from "./group-topics.js";
 import { chatChanges } from "./chat-changes.js";
 import { searchRoom } from "./room-search.js";
-import { sharedGroupHistory } from "./group-history.js";
+import {
+  bindGroupSource,
+  sharedGroupHistory,
+  type GroupSource,
+} from "./group-history.js";
 import { watch } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -1455,13 +1459,46 @@ async function main() {
     };
   });
 
+  async function privateAudience(id: string, memberId: string) {
+    const [creation, members] = await Promise.all([
+      human.getStateEvent(id, EventType.RoomCreate, ""),
+      human.getJoinedRoomMembers(id),
+    ]);
+    return (
+      creation["org.hutian.agents-chat.kind"] === "direct" &&
+      Object.keys(members.joined).length === 2 &&
+      human.getSafeUserId() in members.joined &&
+      memberId in members.joined
+    );
+  }
+
+  app.post("/api/group-history-source", async (event) => {
+    const body = await readBody<{ timeZone?: string }>(event);
+    const { roomId, agent, source } = await messageId(body);
+    const memberId = agent.client.getSafeUserId();
+    if (!(await privateAudience(roomId, memberId)))
+      reject(403, "群记录仅支持已授权私聊。");
+    const scope = await bindGroupSource(
+      human,
+      agent.client,
+      {
+        text: source.content?.body ?? "",
+        before: source.origin_server_ts ?? 0,
+      },
+      body?.timeZone,
+    );
+    if (!(await privateAudience(roomId, memberId)))
+      reject(403, "私聊成员已变化。");
+    return { scope: scope ?? null };
+  });
+
   app.post("/api/member-history", async (event) => {
     const body = await readBody<
       Parameters<typeof readContextPage>[3] & {
         link?: string;
         roomName?: string;
         fromGroup?: boolean;
-        timeZone?: string;
+        groupSource?: GroupSource;
       }
     >(event);
     if (!body) reject(400, "请选择本轮消息。");
@@ -1470,18 +1507,8 @@ async function main() {
       anchor = eventId;
     if (body.link || body.roomName || body.fromGroup === true) {
       if (body.link && body.roomName) reject(400, "请选择一个来源。");
-      const samePrivateAudience = async (id: string) => {
-        const [creation, members] = await Promise.all([
-          human.getStateEvent(id, EventType.RoomCreate, ""),
-          human.getJoinedRoomMembers(id),
-        ]);
-        return (
-          creation["org.hutian.agents-chat.kind"] === "direct" &&
-          Object.keys(members.joined).length === 2 &&
-          human.getSafeUserId() in members.joined &&
-          agent.client.getSafeUserId() in members.joined
-        );
-      };
+      const samePrivateAudience = (id: string) =>
+        privateAudience(id, agent.client.getSafeUserId());
       const privateOnly = "跨会话原话仅支持双方相同的已授权私聊。";
       if (!(await samePrivateAudience(roomId))) reject(403, privateOnly);
       if (body.fromGroup === true) {
