@@ -9,7 +9,9 @@ export async function runtimeInventory(client, nodeId) {
         if (!node.connected) return { ...node, inventory: null };
         try {
           const peer = client.node(node.nodeId);
-          const inventory = await peer.request("inventory", {}, 8000);
+          const inventory = peer.readInventory
+            ? await peer.readInventory(!!nodeId)
+            : await peer.request("inventory", {}, 8000);
           // A response from a replaced session is never a current inventory.
           if (
             !peer.connected ||
