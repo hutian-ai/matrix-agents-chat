@@ -1,6 +1,7 @@
 import { matrixTraffic } from "../matrix-traffic.js";
 import { readContextPage } from "../../src/context-history.js";
 import { roomDirectory, type DirectoryRoom } from "./room-directory.js";
+import { groupTopics, previewText, supportsTopics } from "./group-topics.js";
 import { chatChanges } from "./chat-changes.js";
 import { searchRoom } from "./room-search.js";
 import { sharedGroupHistory } from "./group-history.js";
@@ -571,25 +572,31 @@ async function main() {
     };
   });
 
+  const discussions = groupTopics(human, (id) => byUserId.get(id));
   const directoryIndex = roomDirectory(
     human,
-    async (roomId, joined) => {
-      const [{ message, unread }, membership] = await Promise.all([
-        readChatPreview(roomId),
+    async (room, joined) => {
+      const preview = supportsTopics(room)
+        ? discussions
+            .read(room)
+            .then(
+              ({ message, unread, mainUnread, topicUnread, mainEventId }) => ({
+                message,
+                counts: { unread, mainUnread, topicUnread, mainEventId },
+              }),
+            )
+        : readChatPreview(room.id).then(({ message, unread }) => ({
+            message,
+            counts: { unread },
+          }));
+      const [{ message, counts }, membership] = await Promise.all([
+        preview,
         joined,
       ]);
       if (!message) return null;
       return {
-        unread,
-        // Strip destinations before truncation so long device paths never appear as partial links.
-        text: message.content.body
-          .replace(
-            /!?\[([^\]\r\n]*)\]\((<[^>\r\n]+>|(?:[^()\r\n]|\([^()\r\n]*\))+)\)/g,
-            (_: string, label: string) => label || "附件",
-          )
-          .replace(/\s+/gu, " ")
-          .trim()
-          .slice(0, 200),
+        ...counts,
+        text: previewText(message.content.body),
         timestamp: message.origin_server_ts,
         eventId: message.event_id,
         senderId: message.sender,
@@ -704,7 +711,11 @@ async function main() {
   });
 
   app.post("/api/rooms/read", async (event) => {
-    const body = await readBody<{ roomId?: unknown; eventId?: unknown }>(event);
+    const body = await readBody<{
+      roomId?: unknown;
+      eventId?: unknown;
+      threadRootId?: unknown;
+    }>(event);
     const room = await syncedRoom(body?.roomId, "markRead");
     const roomId = room.id;
     const id = body?.eventId;
@@ -715,7 +726,12 @@ async function main() {
       (await human.fetchRoomEvent(roomId, id));
     if (original.event_id !== id || original.type !== EventType.RoomMessage)
       reject(404, "原消息不存在。");
-    await human.setRoomReadMarkersHttpRequest(roomId, id, undefined, id);
+    const thread = threadOf(original);
+    if (body?.threadRootId !== undefined && body.threadRootId !== thread)
+      reject(400, "消息不属于当前话题。");
+    if (supportsTopics(room)) {
+      await discussions.mark(room, thread, id);
+    } else await human.setRoomReadMarkersHttpRequest(roomId, id, undefined, id);
     return { read: id };
   });
 
@@ -1098,9 +1114,15 @@ async function main() {
         : undefined;
     const room = current ?? (await syncedRoom(roomId, "timeline"));
     const name = room.name;
-    const [page, membership] = await Promise.all([
-      at ? readAnchor(at) : directoryIndex.timeline(room, thread, cursor),
+    const pageRead = at
+      ? undefined
+      : directoryIndex.timeline(room, thread, cursor);
+    const [page, membership, group] = await Promise.all([
+      pageRead ?? readAnchor(at!),
       directoryIndex.membership(room),
+      !at && !cursor && !thread && supportsTopics(room)
+        ? discussions.read(room, pageRead)
+        : undefined,
     ]).catch(roomAccessError);
     if (!Object.hasOwn(membership.joined, human.getSafeUserId()))
       reject(404, "房间不可访问。");
@@ -1390,6 +1412,7 @@ async function main() {
       members,
       agents: roomAgents,
       ...(samePage ? { unchanged: true } : { messages }),
+      ...(group ? { topics: group.topics } : {}),
       viewVersion,
       jobs: jobs.filter((job) => job !== null),
       nextCursor: page.events.length ? page.nextCursor : null,

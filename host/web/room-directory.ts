@@ -6,7 +6,8 @@ import {
   type MatrixClient,
 } from "matrix-js-sdk";
 import { setTimeout as delay } from "node:timers/promises";
-import { readHistory, readThread } from "../../src/message.js";
+import { groupReadType, supportsTopics } from "./group-topics.js";
+import { readHistory, readThread, threadOf } from "../../src/message.js";
 import {
   archivedRoomTag,
   isRoomArchived,
@@ -69,7 +70,9 @@ async function sync(
         ? { types: events, limit: 16 }
         : { types: [], limit: 0 },
       account_data: {
-        types: incremental ? ["m.tag", "m.fully_read"] : ["m.tag"],
+        types: incremental
+          ? ["m.tag", "m.fully_read", groupReadType]
+          : ["m.tag"],
       },
       ephemeral: { types: [] },
     },
@@ -235,7 +238,7 @@ function extendPage(
 // current cursor may advance the index. All commits run in the same queue.
 export function roomDirectory<T>(
   client: MatrixClient,
-  preview: (id: string, members: Promise<Members>) => Promise<T>,
+  preview: (room: DirectoryRoom, members: Promise<Members>) => Promise<T>,
   notify: (timelineIds?: string[], previewIds?: string[]) => void,
 ) {
   let rows = new Map<string, DirectoryRoom>();
@@ -353,7 +356,9 @@ export function roomDirectory<T>(
               room.state?.events?.length ||
               room.state_after?.events?.length ||
               room.timeline?.events?.some((e) => e.type !== "m.room.message") ||
-              room.account_data?.events?.some((e) => e.type !== "m.fully_read"),
+              room.account_data?.events?.some(
+                (e) => e.type !== "m.fully_read" && e.type !== groupReadType,
+              ),
           )
           .map(([id]) => id),
       );
@@ -371,9 +376,18 @@ export function roomDirectory<T>(
         const old = rows.get(id);
         const metadata = metadataChanged.has(id);
         if (old && !metadata && !deltaRoom.timeline?.events?.length) {
-          // A read marker changes the unread count, not the message,
-          // membership or visibility of a running conversation.
           previews.delete(old);
+          if (supportsTopics(old)) {
+            // The main room projects per-topic counts even for unchanged
+            // message pages. Keep the verified page, advance its read state.
+            const updated = { ...old };
+            const known = members.get(old);
+            if (known) members.set(updated, known);
+            for (const entry of pages.values())
+              if (entry.room === old) entry.room = updated;
+            next.set(id, updated);
+            timelines.push(id);
+          }
           continue;
         }
         timelines.push(id);
@@ -421,8 +435,7 @@ export function roomDirectory<T>(
     since = delta.next_batch;
     reconciling = false;
     if (initial) notify();
-    // A read marker changes the directory preview only. An empty ID list
-    // wakes directory subscribers without invalidating a conversation.
+    // Read markers in rooms without topics affect only the directory.
     else if (previewIds) notify(timelines, previewIds);
     else if (changed.length || removed.size) notify(timelines);
   }
@@ -508,6 +521,33 @@ export function roomDirectory<T>(
     return request;
   }
 
+  async function mainHistory(room: DirectoryRoom, cursor: string | null) {
+    let page = await readHistory(client, {
+      roomId: room.id,
+      limit: pageLimit,
+      ...(cursor ? { from: cursor } : {}),
+    });
+    // A busy discussion can fill an entire Matrix page. Continue past such
+    // pages to keep a visible main row and the matching pagination cursor.
+    if (!supportsTopics(room)) return page;
+    const events = page.events;
+    while (
+      page.events.length &&
+      page.nextCursor &&
+      page.events.every((e) => threadOf(e))
+    ) {
+      const from = page.nextCursor;
+      page = await readHistory(client, {
+        roomId: room.id,
+        limit: pageLimit,
+        from,
+      });
+      if (page.nextCursor === from) throw Error("CHAT_INVALID_CURSOR");
+      events.push(...page.events);
+    }
+    return { events, nextCursor: page.events.length ? page.nextCursor : null };
+  }
+
   return {
     read,
     async readPreviews(watchId: unknown) {
@@ -580,11 +620,7 @@ export function roomDirectory<T>(
       stats.timelineMisses++;
       const page = thread
         ? readThread(client, room.id, thread, pageLimit, cursor ?? undefined)
-        : readHistory(client, {
-            roomId: room.id,
-            limit: pageLimit,
-            ...(cursor ? { from: cursor } : {}),
-          });
+        : mainHistory(room, cursor);
       if (!cursor && rows.get(room.id) === room) {
         const cached: CachedPage = { room, expires: Date.now() + 120000, page };
         pages.set(key, cached);
@@ -604,7 +640,7 @@ export function roomDirectory<T>(
       let read = previews.get(room);
       if (!read) {
         stats.previewMisses++;
-        read = preview(room.id, membership(room)).catch((error) => {
+        read = preview(room, membership(room)).catch((error) => {
           if (previews.get(room) === read) previews.delete(room);
           throw error;
         });
