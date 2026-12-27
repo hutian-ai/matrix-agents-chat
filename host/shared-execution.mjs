@@ -189,7 +189,25 @@ async function readExecutionState(query, shared) {
   return original;
 }
 
+async function modelRequest({ clientId, nodeId, request }, shared) {
+  if (!clientId || clientId !== shared.identity.clientId || !nodeId)
+    throw Error("connection_identity_changed");
+  const client = shared.connection;
+  await client.ready;
+  const peer = client.node(nodeId);
+  if (!peer?.connected || !peer.daemonId) throw Error("device_offline");
+  const daemonId = peer.daemonId;
+  const result = await peer.request(
+    "models.ollama",
+    request,
+    request.op === "tags" ? 5000 : 160000,
+  );
+  if (!peer.connected || client.node(nodeId)?.daemonId !== daemonId)
+    throw Error("connection_identity_changed");
+  return result;
+}
 function perform(path, args, shared) {
+  if (path === "/ollama") return modelRequest(args, shared);
   if (path === "/manage") return shared.manage(args);
   if (path === "/read") return readExecutionState(args, shared);
   return runExecution(args, shared);
@@ -258,14 +276,17 @@ async function ownConnection() {
     try {
       if (
         req.method !== "POST" ||
-        !["/run", "/read", "/manage"].includes(req.url)
+        !["/run", "/read", "/manage", "/ollama"].includes(req.url)
       )
         throw new Error("invalid_request");
       req.setEncoding("utf8");
       let body = "";
+      const limit = req.url === "/ollama" ? 1536 * 1024 : 131072;
+      let bytes = 0;
       for await (const chunk of req) {
         body += chunk;
-        if (body.length > 131072) throw new Error("invalid_request");
+        if ((bytes += Buffer.byteLength(chunk)) > limit)
+          throw new Error("invalid_request");
       }
       const argv = JSON.parse(body);
       if (
