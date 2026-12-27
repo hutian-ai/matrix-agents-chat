@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   access,
   copyFile,
+  cp,
   mkdtemp,
   mkdir,
   readFile,
@@ -35,6 +36,11 @@ async function fixture(t) {
       "dir",
     ),
     writeFile(join(root, "package.json"), '{"type":"module"}'),
+    // Keep relative imports inside the isolated checkout. A symlink would
+    // resolve import.meta.dirname against the running host's data directory.
+    cp(new URL("../src", import.meta.url), join(root, "src"), {
+      recursive: true,
+    }),
     copyFile(
       new URL("../host/host-worker.ts", import.meta.url),
       join(host, "host-worker.ts"),
