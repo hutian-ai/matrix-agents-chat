@@ -7,7 +7,11 @@ import {
 } from "matrix-js-sdk";
 import { setTimeout as delay } from "node:timers/promises";
 import { readHistory, readThread } from "../../src/message.js";
-import { archivedRoomTag, parentRoomField } from "../../src/room.js";
+import {
+  archivedRoomTag,
+  isRoomArchived,
+  parentRoomField,
+} from "../../src/room.js";
 
 const metadata = [
   "m.room.create",
@@ -87,32 +91,82 @@ async function sync(
   return result;
 }
 
+function directoryEntry(
+  id: string,
+  state: readonly {
+    type: string;
+    state_key?: string;
+    content: Record<string, unknown>;
+  }[],
+  archived: boolean,
+): DirectoryRoom | undefined {
+  const field = (type: string) =>
+    state.find((e) => e.type === type && e.state_key === "")?.content;
+  const creation = field("m.room.create");
+  if (!creation || state.some((e) => e.type === "m.room.encryption")) return;
+  const parent = creation[parentRoomField];
+  const name = field("m.room.name")?.name;
+  const kind = creation["org.hutian.agents-chat.kind"];
+  const topic = kind === "channel" && field("m.room.topic")?.topic;
+  return {
+    id,
+    archived,
+    name: typeof name === "string" && name.trim() ? name : id,
+    kind: kind === "direct" || kind === "channel" ? kind : "group",
+    ...(typeof topic === "string" && topic ? { topic } : {}),
+    ...(typeof parent === "string" && parent ? { parentRoomId: parent } : {}),
+  };
+}
+
 function snapshot(batch: ISyncResponse) {
   const rows = new Map<string, DirectoryRoom>();
   for (const [id, room] of Object.entries(batch.rooms?.join ?? {})) {
     const state = room.state_after?.events ?? room.state?.events ?? [];
-    const field = (type: string) =>
-      state.find((e) => e.type === type && e.state_key === "")?.content;
-    const creation = field("m.room.create");
-    if (!creation || state.some((e) => e.type === "m.room.encryption"))
-      continue;
     const tags = room.account_data?.events.find((e) => e.type === "m.tag")
       ?.content.tags;
-    const archived = !!tags && Object.hasOwn(tags, archivedRoomTag);
-    const parent = creation[parentRoomField];
-    const name = field("m.room.name")?.name;
-    const kind = creation["org.hutian.agents-chat.kind"];
-    const topic = kind === "channel" && field("m.room.topic")?.topic;
-    rows.set(id, {
+    const entry = directoryEntry(
       id,
-      archived,
-      name: typeof name === "string" && name.trim() ? name : id,
-      kind: kind === "direct" || kind === "channel" ? kind : "group",
-      ...(typeof topic === "string" && topic ? { topic } : {}),
-      ...(typeof parent === "string" && parent ? { parentRoomId: parent } : {}),
-    });
+      state,
+      !!tags && Object.hasOwn(tags, archivedRoomTag),
+    );
+    if (entry) rows.set(id, entry);
   }
   return rows;
+}
+
+// Reconcile a small delta without rebuilding every room. A state request
+// can also return a former member's last snapshot, so require a current join.
+// The caller still invalidates the timeline and membership on every change.
+async function changedRooms(
+  client: MatrixClient,
+  ids: Set<string>,
+  cursor: string,
+) {
+  if (ids.size <= 4) {
+    try {
+      const rows = new Map<string, DirectoryRoom>();
+      await Promise.all(
+        Array.from(ids, async (id) => {
+          const [state, archived] = await Promise.all([
+            client.roomState(id),
+            isRoomArchived(client, id),
+          ]);
+          const me = state.find(
+            (e) =>
+              e.type === "m.room.member" &&
+              e.state_key === client.getSafeUserId(),
+          );
+          if (me?.content.membership !== "join") return;
+          const entry = directoryEntry(id, state, archived);
+          if (entry) rows.set(id, entry);
+        }),
+      );
+      return rows;
+    } catch {
+      // A partial read must never carry an older audience forward.
+    }
+  }
+  return snapshot(await sync(client, cursor, true));
 }
 
 export interface DirectoryRoom {
@@ -303,14 +357,14 @@ export function roomDirectory<T>(
           )
           .map(([id]) => id),
       );
-      // Synapse can reuse a no-since snapshot older than the delta. Anchor
-      // full metadata to this delta without skipping subsequent changes.
+      // Always keep the delta cursor, including when a state read sees
+      // later changes. The next sync must still invalidate those rooms.
       let current = rows;
       if (metadataChanged.size || removed.size) epoch++;
       if (metadataChanged.size) {
         reconciling = true;
         stats.metadata++;
-        current = snapshot(await sync(client, delta.next_batch, true));
+        current = await changedRooms(client, metadataChanged, delta.next_batch);
       } else if (!removed.size) previewIds = changed.map(([id]) => id);
       for (const [id, deltaRoom] of changed) {
         if (removed.has(id)) continue;

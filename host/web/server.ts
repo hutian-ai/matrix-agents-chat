@@ -888,6 +888,7 @@ async function main() {
       name?: unknown;
       transactionId?: unknown;
       agentIds?: unknown;
+      inviteOnCreate?: unknown;
       kind?: unknown;
       topic?: unknown;
       parentRoomId?: unknown;
@@ -948,6 +949,14 @@ async function main() {
         : `web-${body.transactionId}`,
       ...(parentRoomId ? { parentRoomId } : {}),
       name: body.name.trim(),
+      // Only the resolved local account may be invited with a new direct
+      // room. addMembers below still verifies the invite and the actual join
+      // and can resume an interrupted creation using the original alias.
+      ...(body.inviteOnCreate === true &&
+      body.kind === "direct" &&
+      !parentRoomId
+        ? { initialInvite: invited[0]!.client.getSafeUserId() }
+        : {}),
       ...(typeof body.topic === "string" && body.topic.trim()
         ? { topic: body.topic.trim() }
         : {}),

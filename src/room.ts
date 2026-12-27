@@ -77,6 +77,7 @@ export async function ensureRoom(
     kind?: "direct" | "group" | "channel";
     topic?: string;
     parentRoomId?: string;
+    initialInvite?: string;
   },
 ) {
   const domain = owner.getDomain();
@@ -91,6 +92,7 @@ export async function ensureRoom(
       throw error;
     ({ room_id: roomId } = await owner.createRoom({
       room_alias_name: options.aliasLocalpart,
+      ...(options.initialInvite ? { invite: [options.initialInvite] } : {}),
       name: options.name,
       ...(options.topic ? { topic: options.topic } : {}),
       visibility: Visibility.Private,
