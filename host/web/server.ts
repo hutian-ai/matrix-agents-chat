@@ -1438,6 +1438,7 @@ async function main() {
         link?: string;
         roomName?: string;
         fromGroup?: boolean;
+        timeZone?: string;
       }
     >(event);
     if (!body) reject(400, "请选择本轮消息。");

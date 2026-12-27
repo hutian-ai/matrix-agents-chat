@@ -1,6 +1,27 @@
 import { EventType, MsgType, type MatrixClient } from "matrix-js-sdk";
+import { groupHistoryRequest } from "../../src/group-history-request.js";
 import { readHistory } from "../../src/message.js";
 import { isRoomArchived, parentRoomField } from "../../src/room.js";
+
+// Compare calendar dates in the sender's zone. UTC is used only to number
+// civil dates, so a 23-hour or 25-hour day still counts as one day.
+function calendarDay(timeZone?: string) {
+  const format = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+  });
+  return (time: number) => {
+    const parts = Object.fromEntries(
+      format.formatToParts(time).map(({ type, value }) => [type, value]),
+    );
+    return (
+      Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day)) /
+      86_400_000
+    );
+  };
+}
 
 // Selection comes from the human's Matrix message. Neither a model-supplied
 // room ID nor membership on just one side can select a source.
@@ -8,18 +29,23 @@ export async function sharedGroupHistory(
   human: MatrixClient,
   member: MatrixClient,
   request: { text: string; before: number },
-  filter: { since?: number; until?: number; query?: string },
+  filter: { since?: number; until?: number; query?: string; timeZone?: string },
 ) {
-  const text = request.text.replace(/^>.*$/gm, "").trim();
+  const intent = groupHistoryRequest(request.text);
   const empty = { messages: [], nextCursor: null, origin: "group" };
-  if (
-    !request.before ||
-    !/群(?:里|聊|内|中|的|[」”"])|group chat/iu.test(text) ||
-    /(?:不要|不用|别|禁止|无需).{0,10}群|(?:don't|do not).*group chat/iu.test(
-      text,
-    )
-  )
+  if (!request.before || !intent)
     return { ...empty, note: "请在私聊中明确说明要核对的群聊。" };
+  const { text, quoted, generic, dayOffset } = intent;
+  let withinDay: (time: number) => boolean = () => true;
+  if (dayOffset !== undefined) {
+    try {
+      const day = calendarDay(filter.timeZone);
+      const expected = day(request.before) + dayOffset;
+      withinDay = (time) => day(time) === expected;
+    } catch {
+      return { ...empty, note: "无法确认发送端时区，请指定查询日期。" };
+    }
+  }
   const [mine, theirs] = await Promise.all([
     human.getJoinedRooms(),
     member.getJoinedRooms(),
@@ -38,16 +64,9 @@ export async function sharedGroupHistory(
     const { name } = await human.getStateEvent(id, EventType.RoomName, "");
     if (typeof name === "string" && name.trim()) groups.push({ id, name });
   }
-  const quoted = [...text.matchAll(/[「“"]([^」”"\n]+)[」”"]/gu)].map(
-    (m) => m[1],
-  );
   const named = groups.filter((g) =>
     quoted.length ? quoted.includes(g.name) : text.includes(g.name),
   );
-  const generic =
-    /(?:^|昨天|今天|前天|刚才|之前|在|看|下|问|查|[\s，。])群(?:里|聊|内|中)|group chat/iu.test(
-      text,
-    );
   const candidates = named.length
     ? named
     : generic && !quoted.length
@@ -67,20 +86,8 @@ export async function sharedGroupHistory(
   const [viewer, agent] = await Promise.all([read(human), read(member)]);
   const visible = new Map(viewer.events.map((e) => [e.event_id, e]));
   const query = filter.query?.trim().toLowerCase();
-  let since = filter.since ?? 0;
-  let until = Math.min(filter.until ?? request.before, request.before);
-  const relative = text.match(/前天|昨天|昨日|昨晚|今天|今日/g);
-  if (relative?.length === 1) {
-    const day = new Date(request.before);
-    day.setHours(0, 0, 0, 0);
-    day.setDate(
-      day.getDate() +
-        (/今天|今日/.test(relative[0]!) ? 1 : relative[0] === "前天" ? -1 : 0),
-    );
-    until = Math.min(until, day.getTime());
-    day.setDate(day.getDate() - 1);
-    since = Math.max(since, day.getTime());
-  }
+  const since = filter.since ?? 0;
+  const until = Math.min(filter.until ?? request.before, request.before);
   const matches = agent.events.filter((e) => {
     const other = visible.get(e.event_id);
     return (
@@ -90,6 +97,7 @@ export async function sharedGroupHistory(
       e.content["m.relates_to"]?.rel_type !== "m.replace" &&
       e.origin_server_ts >= since &&
       e.origin_server_ts < until &&
+      withinDay(e.origin_server_ts) &&
       other?.content.body === e.content.body &&
       other.sender === e.sender &&
       other.origin_server_ts === e.origin_server_ts &&
