@@ -1,3 +1,4 @@
+import { readOnlyMode } from "@hutian-device/protocol";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -154,6 +155,8 @@ async function submit(directory: string, job: Job, link: Link, retry: boolean) {
     !source.logicalKey
   )
     throw new Error("receipt_identity_conflict");
+  const mode = readOnlyMode(input.provider);
+  if (!mode) throw new Error("unconfirmed_collaboration_mode");
   const result = await runSharedExecution([
     "run",
 
@@ -181,7 +184,7 @@ async function submit(directory: string, job: Job, link: Link, retry: boolean) {
     "--execution-config",
     JSON.stringify({
       ...input.config,
-      mode: "read-only",
+      mode,
       nativeMemory: "disabled",
     }),
     ...(retry ? ["--retry-admission", "yes"] : []),

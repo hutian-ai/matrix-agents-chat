@@ -1,6 +1,8 @@
+import { readOnlyMode } from "@hutian-device/protocol";
 // The device still validates support for the requested mode at admission.
 export function isReadOnlyMode(provider, mode) {
-  return mode === (provider === "zcode" ? "plan" : "read-only");
+  const expected = readOnlyMode(provider);
+  return !!expected && mode === expected;
 }
 
 export function isWorkspaceDshModel(provider, model) {

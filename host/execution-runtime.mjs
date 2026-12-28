@@ -23,7 +23,7 @@ import { isMainThread } from "node:worker_threads";
 import { randomUUID, createHash } from "node:crypto";
 import writeFileAtomic from "write-file-atomic";
 import { missingLaunchPath } from "./runtime-failure.mjs";
-import { isWorkspaceDshModel } from "./runtime-inventory.mjs";
+import { isReadOnlyMode, isWorkspaceDshModel } from "./runtime-inventory.mjs";
 import {
   collectOutputs,
   outputIssue,
@@ -531,7 +531,7 @@ export async function runExecution(argv, shared) {
     };
     if (
       prior &&
-      (input.config?.mode !== "read-only" ||
+      (!isReadOnlyMode(input.provider, input.config?.mode) ||
         input.config.nativeMemory !== "disabled" ||
         input.previousRunId !== prior ||
         !input.resumeSessionId ||
