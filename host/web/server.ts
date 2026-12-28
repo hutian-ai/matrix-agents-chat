@@ -1525,20 +1525,16 @@ async function main() {
   }
 
   app.post("/api/group-history-source", async (event) => {
-    const body = await readBody<{ timeZone?: string }>(event);
+    const body = await readBody<{ groupId?: string; hours?: number }>(event);
     const { roomId, agent, source } = await messageId(body);
     const memberId = agent.client.getSafeUserId();
     if (!(await privateAudience(roomId, memberId)))
       reject(403, "群记录仅支持已授权私聊。");
-    const scope = await bindGroupSource(
-      human,
-      agent.client,
-      {
-        text: source.content?.body ?? "",
-        before: source.origin_server_ts ?? 0,
-      },
-      body?.timeZone,
-    );
+    const scope = await bindGroupSource(human, agent.client, {
+      groupId: body?.groupId,
+      hours: body?.hours,
+      before: source.origin_server_ts ?? 0,
+    });
     if (!(await privateAudience(roomId, memberId)))
       reject(403, "私聊成员已变化。");
     return { scope: scope ?? null };
@@ -1557,8 +1553,8 @@ async function main() {
     const { roomId, eventId, agent, source } = await messageId(body);
     let room = roomId,
       anchor = eventId;
-    if (body.link || body.roomName || body.fromGroup === true) {
-      if (body.link && body.roomName) reject(400, "请选择一个来源。");
+    if (body.roomName !== undefined) reject(400, "请使用原消息链接。");
+    if (body.link || body.fromGroup === true) {
       const samePrivateAudience = (id: string) =>
         privateAudience(id, agent.client.getSafeUserId());
       const privateOnly = "跨会话原话仅支持双方相同的已授权私聊。";
@@ -1570,7 +1566,6 @@ async function main() {
           human,
           agent.client,
           {
-            text: source.content?.body ?? "",
             before: source.origin_server_ts ?? 0,
           },
           body,
@@ -1590,79 +1585,9 @@ async function main() {
         anchor = decodeURIComponent(match[2]!);
         if (room === roomId || !anchor.startsWith("$"))
           reject(400, "请使用当前会话内的查找。");
-      } else {
-        const name = body.roomName;
-        if (
-          typeof name !== "string" ||
-          !name.trim() ||
-          name.length > 80 ||
-          ![`「${name}」`, `“${name}”`, `"${name}"`].some((t) =>
-            source.content?.body?.includes(t),
-          )
-        )
-          reject(403, "请在提问中用引号明确指出旧私聊名称。");
-        const [viewerRooms, memberRooms] = await Promise.all([
-          human.getJoinedRooms(),
-          agent.client.getJoinedRooms(),
-        ]);
-        const joined = new Set(memberRooms.joined_rooms);
-        const matches = await Promise.all(
-          viewerRooms.joined_rooms
-            .filter((id) => id !== roomId && joined.has(id))
-            .map(async (id) =>
-              (await roomName(id)) === name && (await samePrivateAudience(id))
-                ? id
-                : null,
-            ),
-        );
-        const found = matches.filter((id): id is string => id !== null);
-        if (found.length !== 1)
-          reject(400, "没有唯一可确认的来源，请引用原消息链接。");
-        room = await requireRoom(found[0]);
       }
       await requireAgent(room, agent.id);
       if (!(await samePrivateAudience(room))) reject(403, privateOnly);
-      if (body.roomName) {
-        let from: string | undefined;
-        const seen = new Set<string>();
-        for (;;) {
-          const page = await readHistory(agent.client, {
-            roomId: room,
-            limit: 100,
-            ...(from ? { from } : {}),
-          });
-          const latest = page.events.find(
-            (m) =>
-              m.content?.msgtype === MsgType.Text &&
-              !!source.origin_server_ts &&
-              m.origin_server_ts < source.origin_server_ts &&
-              !threadOf(m),
-          );
-          if (latest) {
-            const result = await readContextPage(
-              agent.client,
-              room,
-              latest.event_id,
-              body,
-              {
-                requestRoom: roomId,
-                requestEvent: eventId,
-                before: source.origin_server_ts!,
-              },
-            );
-            return {
-              ...result,
-              messages: result.messages.filter(
-                (m) => m.time < source.origin_server_ts!,
-              ),
-            };
-          }
-          if (!page.nextCursor || seen.has(page.nextCursor))
-            return { messages: [], nextCursor: null };
-          from = page.nextCursor;
-          seen.add(from);
-        }
-      }
       const linked = await human.fetchRoomEvent(room, anchor);
       if (
         !linked.origin_server_ts ||

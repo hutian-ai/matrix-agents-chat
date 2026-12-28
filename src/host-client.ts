@@ -1,6 +1,5 @@
 /** Protocol for the optional local execution host, separate from the Matrix SDK. */
 export const HOST_PROTOCOL_VERSION = "1";
-export { groupHistoryRequest } from "./group-history-request.js";
 export class HostClientError extends Error {
   readonly status: number;
   readonly kind: "transport" | "protocol" | "http";
