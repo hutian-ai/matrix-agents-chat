@@ -11,6 +11,7 @@ import {
 } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { MatrixClient } from "matrix-js-sdk";
+import { localRoot } from "../src/local-root.mjs";
 import {
   chatFileBytes,
   publishMedia,
@@ -19,7 +20,7 @@ import {
 } from "./chat-media.js";
 export { stageChatFile, type ChatFile };
 
-const directory = resolve(import.meta.dirname, "../.local/chat-uploads");
+const directory = resolve(localRoot, ".local/chat-uploads");
 const scratch = resolve(directory, "parts");
 const chunkBytes = 2 * 1024 * 1024;
 const ttl = 15 * 60_000;

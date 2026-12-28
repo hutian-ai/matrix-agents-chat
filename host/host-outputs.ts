@@ -1,4 +1,5 @@
 import { fork } from "node:child_process";
+import { localRoot } from "../src/local-root.mjs";
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
@@ -41,8 +42,10 @@ export async function retrieveHostOutputs(
   // and can share its device connection with other runs after the tab closes.
   await new Promise<void>((accept, reject) => {
     const child = fork(new URL(import.meta.url), [scope, runId], {
-      execArgv: ["--import", "tsx"],
-      cwd: resolve(import.meta.dirname, ".."),
+      execArgv: import.meta.filename.endsWith(".ts")
+        ? ["--import", import.meta.resolve("tsx")]
+        : [],
+      cwd: localRoot,
       stdio: ["ignore", "ignore", "ignore", "ipc"],
       detached: true,
     });
@@ -175,11 +178,7 @@ if (
   void (async () => {
     if (!scope || !/^[a-f0-9]{64}$/.test(scope) || !runId)
       throw new Error("invalid_run");
-    const directory = resolve(
-      import.meta.dirname,
-      "../.local/agent-host",
-      scope,
-    );
+    const directory = resolve(localRoot, ".local/agent-host", scope);
     const job = JSON.parse(
       await readFile(resolve(directory, "job.json"), "utf8"),
     );

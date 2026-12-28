@@ -1,4 +1,5 @@
 import { chatSessionKey } from "./chat-session.js";
+import { localRoot } from "../src/local-root.mjs";
 
 import {
   confirmedChatPosition,
@@ -412,7 +413,7 @@ export function jobLocation(
     .digest("hex");
   return {
     scope,
-    directory: resolve(import.meta.dirname, "../.local/agent-host", scope),
+    directory: resolve(localRoot, ".local/agent-host", scope),
   };
 }
 
@@ -630,11 +631,10 @@ export async function runHostRequest(args: {
   let preparing: { job: Job; jobFile: string } | undefined;
   const signal = args.signal ?? new AbortController().signal;
   try {
-    const root = resolve(import.meta.dirname, "..");
     const profile = args.agent ?? (await loadAgentProfiles())[0]!;
     if (!profile.hostConfigFile) throw new Error("HOST_NOT_CONFIGURED");
     const raw = await loadDotenv({
-      cwd: root,
+      cwd: localRoot,
       fileName: profile.hostConfigFile,
       env: {},
       interpolate: false,

@@ -1,4 +1,5 @@
 import { matrixTraffic } from "./matrix-traffic.js";
+import { localRoot as root } from "../src/local-root.mjs";
 import { fork } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync } from "node:fs";
@@ -29,7 +30,9 @@ import {
   type HostContext,
 } from "./execution-host.js";
 
-const root = resolve(import.meta.dirname, "..");
+const workerArgs = import.meta.filename.endsWith(".ts")
+  ? ["--import", import.meta.resolve("tsx")]
+  : [];
 const directory = resolve(root, ".local/host-worker");
 const execution = resolve(directory, "execution");
 interface Operation {
@@ -995,16 +998,12 @@ export async function launchHostRequest(
 // Preload only the code. No identity, room, lock or request is held while
 // waiting. An assigned worker remains detached and processes exactly one id.
 function spawnWorker() {
-  const child = fork(
-    resolve(import.meta.dirname, "host-worker.ts"),
-    ["--standby"],
-    {
-      cwd: root,
-      execArgv: ["--import", "tsx"],
-      detached: true,
-      stdio: ["ignore", "ignore", "ignore", "ipc"],
-    },
-  );
+  const child = fork(import.meta.filename, ["--standby"], {
+    cwd: root,
+    execArgv: workerArgs,
+    detached: true,
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
+  });
   child.unref();
   child.channel?.unref();
   return child;
@@ -1058,13 +1057,7 @@ async function launchWorker(operation: Operation) {
   try {
     const child = x(
       process.execPath,
-      [
-        "--import",
-        "tsx",
-        resolve(import.meta.dirname, "host-worker.ts"),
-        "--operation",
-        operation.id,
-      ],
+      [...workerArgs, import.meta.filename, "--operation", operation.id],
       {
         persist: true,
         nodeOptions: { cwd: root, stdio: ["ignore", log.fd, log.fd] },

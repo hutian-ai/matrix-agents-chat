@@ -3,6 +3,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { loadDotenv } from "c12";
 import { type MatrixClient } from "matrix-js-sdk";
 import { loadLocalClient, loadSessionFile } from "../src/local.js";
+import { localRoot as root } from "../src/local-root.mjs";
 import { createMatrixClient } from "../src/matrix-client.js";
 import { provisionIdentity } from "../src/identity.js";
 import lockfile from "proper-lockfile";
@@ -16,7 +17,6 @@ export interface AgentProfile {
   hostConfigFile?: string;
 }
 
-const root = resolve(import.meta.dirname, "..");
 function privateFile(value: unknown) {
   if (typeof value !== "string" || !value)
     throw new Error("AGENT_CONFIG_INVALID");
