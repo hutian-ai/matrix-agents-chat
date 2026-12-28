@@ -550,7 +550,12 @@ export async function runExecution(argv, shared) {
         throw new Error("caller_bridge_invalid");
       if (!waiting || plan || prior) {
         const catalog = await callerRequest({ action: "describe" });
-        if (plan?.directHistory) {
+        if (
+          plan?.directHistory ||
+          (plan?.mode === "shared" &&
+            (typeof catalog.referenceMaterial === "string" ||
+              (waiting && transfer?.referenceDigest)))
+        ) {
           // Only the authenticated application can admit the original excerpts.
           // A busy-device retry must match its frozen receipt without rewriting it.
           const material = catalog.referenceMaterial;
