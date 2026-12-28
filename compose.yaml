@@ -8,7 +8,7 @@ services:
     ports:
       - "127.0.0.1:${MATRIX_PORT:-8008}:8008"
     volumes:
-      - ./.local/synapse:/data
+      - "${HUTIAN_SYNAPSE_DATA:-./.local/synapse}:/data"
     healthcheck:
       test: ["CMD", "curl", "-fSs", "http://localhost:8008/health"]
       interval: 3s

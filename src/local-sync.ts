@@ -6,6 +6,7 @@ import lockfile from "proper-lockfile";
 import writeFileAtomic from "write-file-atomic";
 import { loadLocalClient, loadLocalRoom } from "./local.js";
 import { syncRoom } from "./sync.js";
+import { localRoot } from "./local-root.mjs";
 
 export async function syncLocalRoom(options: {
   peer: boolean;
@@ -25,7 +26,7 @@ export async function syncLocalRoom(options: {
   const scope = createHash("sha256")
     .update(JSON.stringify(identity))
     .digest("hex");
-  const directory = `${import.meta.dirname}/../.local/sync`;
+  const directory = `${localRoot}/.local/sync`;
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const fileName = `${directory}/${scope}.json`;
   const controller = new AbortController();

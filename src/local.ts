@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { cleanEnv, str, url } from "envalid";
 import { type MatrixClient } from "matrix-js-sdk";
 import { createMatrixClient } from "./matrix-client.js";
+import { localRoot } from "./local-root.mjs";
 
 const reporter = ({ errors }: { errors: Record<string, unknown> }) => {
   if (Object.keys(errors).length > 0) throw new Error("LOCAL_CONFIG_INVALID");
@@ -11,7 +12,7 @@ const reporter = ({ errors }: { errors: Record<string, unknown> }) => {
 async function readPrivateJson(fileName: string) {
   try {
     return JSON.parse(
-      await readFile(`${import.meta.dirname}/../.local/${fileName}`, "utf8"),
+      await readFile(resolve(localRoot, ".local", fileName), "utf8"),
     );
   } catch {
     throw new Error("LOCAL_CONFIG_INVALID");
@@ -30,7 +31,7 @@ export async function loadLocalClient(peer = false, profile?: string) {
         ? "matrix-peer-session.json"
         : "matrix-session.json"
       : `matrix-${profile}-session.json`;
-  return loadSessionFile(resolve(import.meta.dirname, "../.local", file));
+  return loadSessionFile(resolve(localRoot, ".local", file));
 }
 
 /** 仅供可信的本机 CLI / 宿主读取指定会话，不接受网页传入的路径。 */

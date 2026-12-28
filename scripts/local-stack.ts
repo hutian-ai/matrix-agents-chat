@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { access, appendFile, mkdir, readFile } from "node:fs/promises";
+import { access, appendFile, mkdir, readdir, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { defineCommand, runMain } from "citty";
 import { cleanEnv, port } from "envalid";
@@ -14,9 +14,11 @@ import {
   provisionIdentity,
 } from "../src/index.js";
 import { loadLocalClient, loadSessionFile } from "../src/local.js";
+import { localRoot } from "../src/local-root.mjs";
 
 const root = resolve(import.meta.dirname, "..");
-const local = resolve(root, ".local");
+const local = resolve(localRoot, ".local");
+const standalone = localRoot !== root;
 const image = "matrixdotorg/synapse:v1.164.2";
 interface Stack {
   version: 1;
@@ -54,7 +56,10 @@ const read = async (file: string) =>
 async function docker(stack: Stack, args: string[], stdin?: string) {
   const result = await x(stack.docker, [...stack.dockerArgs, ...args], {
     ...(stdin === undefined ? {} : { stdin }),
-    nodeOptions: { cwd: root },
+    nodeOptions: {
+      cwd: root,
+      env: { ...process.env, HUTIAN_SYNAPSE_DATA: resolve(local, "synapse") },
+    },
   });
   await appendFile(resolve(local, "stack.log"), result.stdout + result.stderr, {
     mode: 0o600,
@@ -68,12 +73,12 @@ function compose(stack: Stack, args: string[]) {
     "--project-name",
     stack.project,
     "--env-file",
-    ".local/stack.env",
+    resolve(local, "stack.env"),
     "-f",
     "compose.yaml",
     "-f",
     stack.externalDatabase
-      ? ".local/database-compose.json"
+      ? resolve(local, "database-compose.json")
       : "compose.postgres.yaml",
     ...args,
   ]);
@@ -88,9 +93,15 @@ async function prepare(args: {
   "web-port": string;
   database?: string | undefined;
 }) {
+  // A release may resume its interrupted setup. Never reinitialize a
+  // completed installation or adopt unrelated files in a private home.
+  if (standalone && (await exists(resolve(local, "matrix-room.json"))))
+    throw new Error("EXISTING_INSTALLATION");
   if (await exists(resolve(local, "stack.json")))
     return read("stack.json") as Promise<Stack>;
   if (
+    (standalone &&
+      (await readdir(local)).some((file) => file !== "stack.log")) ||
     (await exists(resolve(local, "matrix-session.json"))) ||
     (await exists(resolve(local, "synapse/homeserver.yaml")))
   ) {
@@ -124,6 +135,23 @@ async function prepare(args: {
     runAs: `${process.getuid?.() ?? 991}:${process.getgid?.() ?? 991}`,
     externalDatabase: Boolean(args.database),
   };
+  if (standalone) {
+    const label = "label=com.docker.compose.project=" + stack.project;
+    for (const kind of ["container", "volume", "network"])
+      if (
+        (
+          await docker(stack, [
+            kind,
+            "ls",
+            ...(kind === "container" ? ["-a"] : []),
+            "-q",
+            "--filter",
+            label,
+          ])
+        ).trim()
+      )
+        throw new Error("EXISTING_INSTALLATION");
+  }
   let database = {
     host: "postgres",
     port: 5432,
@@ -317,7 +345,9 @@ os.chmod(path,0o600)
     { mode: 0o600 },
   );
   console.log(
-    `聊天环境已就绪。运行 pnpm web，打开 http://127.0.0.1:${stack.webPort}。`,
+    standalone
+      ? `聊天环境已就绪。请启动独立聊天宿主，端口 ${stack.webPort}。`
+      : `聊天环境已就绪。运行 pnpm web，打开 http://127.0.0.1:${stack.webPort}。`,
   );
   console.log(
     "助手身份已准备好。要获得真实回复，请接入 SDK 宿主或在工作台登记执行设备。",
@@ -347,7 +377,9 @@ const main = defineCommand({
     },
     project: {
       type: "string",
-      default: "matrix-team-chat",
+      default: standalone
+        ? "hutian-chat-" + randomBytes(8).toString("hex")
+        : "matrix-team-chat",
       description: "独立 Compose 项目名",
     },
     server: {
@@ -411,7 +443,7 @@ const main = defineCommand({
       const code = error instanceof Error ? error.message : "";
       console.error(
         code === "EXISTING_INSTALLATION"
-          ? "已检测到既有手工环境，未覆盖配置或数据。请继续使用原服务入口；独立安装请使用新目录。"
+          ? "已有配置或 Compose 项目，未覆盖。已有安装请使用原服务入口；新安装请使用独立目录和项目名。"
           : "操作未完成，已有数据与凭据保留。请检查 Docker、私有配置与 .local/stack.log，沿同一命令继续。",
       );
       process.exitCode = 1;
