@@ -120,15 +120,37 @@ export function groupHistoryRequest(message: string) {
   };
 }
 
-// A default time range is safe only for a complete history request. Apply
-// the same grammar after removing a verified room name and parsed time.
-export function groupHistorySubject(subject: string) {
+// Parse the predicate and its object separately. The room placeholder is
+// supplied only after matching a real room, never by free-form caller input.
+// Every date, range and modifier must be consumed before a default is safe.
+export function groupHistorySubject(subject: string, room?: string) {
+  const text = subject.trim().replace(/[，。？！?!.\s]+$/u, "");
+  const at = room ? text.indexOf(room) : text.search(/群|\bgroup\b/iu);
+  if (at < 0 || (room && at !== text.lastIndexOf(room))) return false;
+  const prefix = text.slice(0, at).trim();
+  const tail = text.slice(at + (room?.length ?? 0)).trim();
+  const object = room ? "群" + tail : tail;
+  const english = room ? `group ${tail}` : tail;
+  if (/^group\s+(?:chat|messages?|history)$/iu.test(english))
+    return /^(?:please\s+)?(?:search|find|check|show|read|recap|summarize|summarise)(?:\s+the)?$/iu.test(
+      prefix,
+    );
+  if (
+    !/^群(?:里|聊|内|中)?[\s的]*(?:消息|聊天记录|记录|讨论|发言|对话|历史|聊了什么|说了什么|有什么消息|讨论了什么)$/u.test(
+      object,
+    )
+  )
+    return false;
+  // Parse a first-person request, polite imperative or question. Repeated
+  // monosyllabic verbs have the same object. Unknown nouns, additional
+  // addressees and unconsumed time modifiers never become a default room.
+  const predicate = prefix
+    .replace(/^(?:(?:请|麻烦|帮我)\s*){0,2}(?:我(?:想|要))?/u, "")
+    .replace(/(?:一下|在|最近|的|[\s，。])+$/u, "");
   return (
-    /^(?:帮我|麻烦|请|看|查|询|一下|搜|索|找|翻|回顾|回忆|总结|整理|核对|确认|在|的|最近|[\s，。])*群(?:里|聊|内|中)?[\s的]*(?:消息|聊天记录|记录|讨论|发言|对话|历史|聊了什么|说了什么|有什么消息|讨论了什么)[\s，。？！?!]*$/u.test(
-      subject.trim(),
-    ) ||
-    /^(?:please\s+)?(?:search|find|check|show|read|recap|summarize|summarise)\s+(?:the\s+)?group\s+(?:chat|messages?|history)[\s?.!]*$/iu.test(
-      subject.trim(),
+    !predicate ||
+    /^(?:([查找搜看翻])\1?|查询|搜索|回顾|回忆|总结|整理|核对|确认)$/u.test(
+      predicate,
     )
   );
 }

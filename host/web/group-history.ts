@@ -94,21 +94,6 @@ function calendarFilter(
   return { since, until };
 }
 
-// A name inside a longer name is not an address. Unrecognized boundaries
-// require an exact quoted name rather than a fallback to another room.
-function namesGroup(text: string, name: string) {
-  const at = text.indexOf(name);
-  return (
-    at >= 0 &&
-    /(?:^|请|查|查询|找|搜|搜索|回顾|看看?|一下|核对|总结|整理|在|问|的|[\s，,:：])$/u.test(
-      text.slice(0, at),
-    ) &&
-    /^(?:$|里|内|中|的|消息|记录|讨论|发言|聊了|说了|[，。？！\s,?!])/u.test(
-      text.slice(at + name.length),
-    )
-  );
-}
-
 // The original DM selects one source before the turn can queue. The model
 // cannot supply a source. Unknown modifiers must never become "all recent".
 type Request = { text: string; before: number };
@@ -162,7 +147,7 @@ async function selectGroup(
       : text.includes(g.name) && !subject.includes(g.name),
   );
   const named = groups.filter((g) =>
-    quoted.length ? quoted[0] === g.name : namesGroup(subject, g.name),
+    quoted.length ? quoted[0] === g.name : groupHistorySubject(subject, g.name),
   );
   const candidates = named.length
     ? named
@@ -174,14 +159,7 @@ async function selectGroup(
   const group = candidates[0]!;
   // Account for the complete scope around the resolved name. In particular,
   // a modifier that was not understood as a date, time or range stops here.
-  const target = quoted.length ? "◇" : group.name;
-  if (
-    !generic &&
-    !["群", "group"].some((label) =>
-      groupHistorySubject(subject.replace(target, label)),
-    )
-  )
-    return;
+  if (quoted.length && !groupHistorySubject(subject, "◇")) return;
   const scope: GroupSource = {
     roomId: group.id,
     before: request.before,
