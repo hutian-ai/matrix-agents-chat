@@ -308,6 +308,7 @@ export async function insertQueuedRequest(
     threadRootId: string | null;
     targetEventId: string;
     runId: string;
+    insertionScope: string;
     text: string;
   },
 ) {
@@ -342,6 +343,9 @@ export async function insertQueuedRequest(
       item.context.deliveryKeyHash ||
       !active ||
       !sameConversation(active, item) ||
+      !input.insertionScope ||
+      item.context.sessionScopeVersion !== input.insertionScope ||
+      active.context?.sessionScopeVersion !== input.insertionScope ||
       active.userId !== item.userId ||
       active.deviceId !== item.deviceId ||
       active.eventId !== input.targetEventId ||

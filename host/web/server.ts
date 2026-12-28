@@ -12,7 +12,7 @@ import {
 } from "./group-history.js";
 import { watch } from "node:fs";
 import { parentPort } from "node:worker_threads";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { access, readdir, readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -2479,12 +2479,16 @@ async function main() {
       const { roomId, eventId, agent, source } = await messageId(body);
       const text = insertionText(source.content!, agent.client.getSafeUserId());
       if (
+        !text ||
+        createHash("sha256").update(text.trim()).digest("hex") !==
+          body.insertionDigest ||
+        typeof body.insertionScope !== "string" ||
+        !/^[a-f0-9]{64}$/u.test(body.insertionScope) ||
         typeof body.targetEventId !== "string" ||
         !body.targetEventId.startsWith("$") ||
         body.targetEventId.length > 500 ||
         typeof body.runId !== "string" ||
-        !/^[\da-f-]{36}$/i.test(body.runId) ||
-        !text
+        !/^[\da-f-]{36}$/i.test(body.runId)
       )
         reject(422, "只能插入发给单个成员的纯文字消息。");
       try {
@@ -2494,6 +2498,7 @@ async function main() {
           eventId,
           threadRootId: await executionThread(human, roomId, source),
           targetEventId: body.targetEventId,
+          insertionScope: body.insertionScope,
           runId: body.runId,
           text,
         });
