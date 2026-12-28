@@ -247,6 +247,7 @@ export interface HostContext {
   employmentMaterial?: string;
   sessionScopeVersion?: string;
   chatHistoryMode?: "direct" | "shared";
+  historyBlocked?: true;
   directHistory?:
     "standalone" | "focused" | "continuation" | "review" | "followup";
   nodeId?: string;
@@ -1023,11 +1024,12 @@ export async function runHostRequest(args: {
           checkpoint &&
           checkpoint.eventId === args.context?.queueOrder?.laterPredecessor &&
           checkpoint.replyEventId === args.context?.continuationReplyId;
-        const directHistory = scopedText
-          ? "standalone"
-          : historyMode === "direct"
-            ? args.context?.directHistory
-            : undefined;
+        const directHistory =
+          scopedText || args.context?.historyBlocked
+            ? "standalone"
+            : historyMode === "direct"
+              ? args.context?.directHistory
+              : undefined;
         const relation = source.content["m.relates_to"];
         // Matrix adds a fallback reply to ordinary thread messages. It does
         // not mean the user chose to send the root text to a workspace model.
@@ -1041,6 +1043,7 @@ export async function runHostRequest(args: {
         // proofs for workspace DSH, but only send explicitly supplied excerpts.
         const includeRecent =
           !workspaceDshModel &&
+          directHistory !== "standalone" &&
           (historyMode === "shared" ||
             (historyMode === "direct" &&
               !!args.context?.sessionScopeVersion &&
@@ -1062,7 +1065,7 @@ export async function runHostRequest(args: {
                 includeRecent,
               );
         const history =
-          window || workspaceDshModel
+          window || workspaceDshModel || args.context?.historyBlocked
             ? []
             : await readHistoryThrough(
                 agent,
@@ -1158,7 +1161,9 @@ export async function runHostRequest(args: {
             resolve(directory, "chat-sources.json"),
             JSON.stringify({
               mode: historyMode,
-              directHistory,
+              ...(args.context?.historyBlocked
+                ? { historyBlocked: true }
+                : { directHistory }),
               ...(scopedText ? { checkpointOnly: true } : {}),
               relatedIds,
               hasAttachments:
@@ -1180,7 +1185,7 @@ export async function runHostRequest(args: {
               events: window.retained
                 .filter((e) => !deferred.has(e.event_id))
                 .map((e) => {
-                  if (workspaceDshModel || scopedText)
+                  if (workspaceDshModel || directHistory === "standalone")
                     return { id: e.event_id, omitted: true };
                   const text = e.sender + ": " + e.content.body;
                   const replyTo =

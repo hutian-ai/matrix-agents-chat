@@ -110,7 +110,11 @@ export function selectChatContext(plan, previous) {
     queued &&
     !!plan.laterPredecessor &&
     plan.laterPredecessor === previous?.eventId;
-  const directHistory = mode === "direct" ? plan.directHistory : undefined;
+  const directHistory = plan.historyBlocked
+    ? "standalone"
+    : mode === "direct"
+      ? plan.directHistory
+      : undefined;
   const standalone = directHistory === "standalone";
   const resume =
     (!standalone || plan.checkpointOnly === true) &&

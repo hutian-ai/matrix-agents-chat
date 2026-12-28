@@ -1912,6 +1912,7 @@ async function main() {
               "employmentMaterial",
               "sessionScopeVersion",
               "chatHistoryMode",
+              "historyBlocked",
               "directHistory",
               "nodeId",
               "provider",
@@ -2068,6 +2069,13 @@ async function main() {
           !context.sessionScopeVersion)
       )
         reject(400, "会话历史配置无效。");
+      if (
+        context.historyBlocked !== undefined &&
+        (context.historyBlocked !== true ||
+          !context.chatHistoryMode ||
+          context.directHistory !== undefined)
+      )
+        reject(400, "单轮历史限制无效。");
       if (
         context.directHistory !== undefined &&
         (context.chatHistoryMode !== "direct" ||
