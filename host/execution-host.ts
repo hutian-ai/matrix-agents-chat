@@ -23,7 +23,7 @@ import { EventType, MsgType, type MatrixClient } from "matrix-js-sdk";
 import { currentAttempt, observeJob } from "./continuation.js";
 import { publicOutputLinks } from "./output-transfer.mjs";
 import { missingLaunchPath } from "./runtime-failure.mjs";
-import { isWorkspaceDshModel } from "./runtime-inventory.mjs";
+import { isReadOnlyMode, isWorkspaceDshModel } from "./runtime-inventory.mjs";
 import { runSharedExecution, executionIdentity } from "./shared-execution.mjs";
 import lockfile from "proper-lockfile";
 
@@ -774,6 +774,22 @@ export async function runHostRequest(args: {
         reason: "没有 设备回执，不能据此判断未执行；未重新派发。",
       };
     }
+    // Only the caller's excerpts and a verified checkpoint may cross this
+    // boundary. Never fall back to replaying the room on a mode mismatch.
+    const scopedText =
+      !returning &&
+      args.context?.interactive &&
+      args.context.executionMode === "text" &&
+      !!args.context.sessionScopeVersion &&
+      !args.context.toolBridgeToken;
+    if (
+      scopedText &&
+      !isReadOnlyMode(
+        args.context?.provider ?? config.DEVICE_PROVIDER,
+        args.context?.config?.mode,
+      )
+    )
+      throw new HostRequestError("无法确认文本协作的只读模式，未派发。");
     if (!returning) {
       failure = "无法保存宿主操作记录，未确认任务已创建。";
       signal.throwIfAborted();
@@ -847,8 +863,9 @@ export async function runHostRequest(args: {
       const workspaceDshModel = isWorkspaceDshModel(job.provider, job.model)
         ? job.model
         : undefined;
-      const historyMode =
-        !returning && job.interactive && args.context?.toolBridgeToken
+      const historyMode = scopedText
+        ? "direct"
+        : !returning && job.interactive && args.context?.toolBridgeToken
           ? args.context.chatHistoryMode
           : undefined;
       let checkpoint = null;
@@ -885,6 +902,7 @@ export async function runHostRequest(args: {
             ...(job.voiceCall && { voiceCall: job.voiceCall }),
             sessionScopeVersion: args.context.sessionScopeVersion,
             workspaceDshModel,
+            ...(scopedText ? { checkpointOnly: true } : {}),
             config: job.config,
           });
           const pointerFile = sessionPointerPath(jobs, sessionKey, owner);
@@ -973,6 +991,7 @@ export async function runHostRequest(args: {
           const first = inputs[0]!;
           if (
             !workspaceDshModel &&
+            !scopedText &&
             historyMode === "direct" &&
             args.context?.directHistory === "followup" &&
             inputs.length === 1 &&
@@ -1003,8 +1022,11 @@ export async function runHostRequest(args: {
           checkpoint &&
           checkpoint.eventId === args.context?.queueOrder?.laterPredecessor &&
           checkpoint.replyEventId === args.context?.continuationReplyId;
-        const directHistory =
-          historyMode === "direct" ? args.context?.directHistory : undefined;
+        const directHistory = scopedText
+          ? "standalone"
+          : historyMode === "direct"
+            ? args.context?.directHistory
+            : undefined;
         const relation = source.content["m.relates_to"];
         // Matrix adds a fallback reply to ordinary thread messages. It does
         // not mean the user chose to send the root text to a workspace model.
@@ -1113,7 +1135,7 @@ export async function runHostRequest(args: {
         const { prompt, blocks } = buildChatPrompt({
           hostInstructions,
           context: args.context,
-          historyMode,
+          historyMode: scopedText ? undefined : historyMode,
           body: source.content.body,
           messageContext: context,
           silentNoUpdate: job.silentNoUpdate,
@@ -1136,6 +1158,7 @@ export async function runHostRequest(args: {
             JSON.stringify({
               mode: historyMode,
               directHistory,
+              ...(scopedText ? { checkpointOnly: true } : {}),
               relatedIds,
               hasAttachments:
                 directHistory &&
@@ -1156,7 +1179,7 @@ export async function runHostRequest(args: {
               events: window.retained
                 .filter((e) => !deferred.has(e.event_id))
                 .map((e) => {
-                  if (workspaceDshModel)
+                  if (workspaceDshModel || scopedText)
                     return { id: e.event_id, omitted: true };
                   const text = e.sender + ": " + e.content.body;
                   const replyTo =

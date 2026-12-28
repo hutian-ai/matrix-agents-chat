@@ -17,6 +17,7 @@ export function chatSessionKey(
     voiceCall?: true;
     sessionScopeVersion: string;
     workspaceDshModel?: string | undefined;
+    checkpointOnly?: true;
     config: Record<string, string> | undefined;
   },
 ) {
@@ -33,6 +34,7 @@ export function chatSessionKey(
   const scope = {
     sessionScopeVersion,
     ...(chat.voiceCall && { voiceCall: true }),
+    ...(chat.checkpointOnly && { checkpointOnly: true }),
     ...(chat.workspaceDshModel && {
       workspaceDshModel: chat.workspaceDshModel,
     }),

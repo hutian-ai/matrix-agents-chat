@@ -1,3 +1,5 @@
+export function isReadOnlyMode(provider: unknown, mode: unknown): boolean;
+
 export function isWorkspaceDshModel(
   provider: unknown,
   model: unknown,

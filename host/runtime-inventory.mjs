@@ -1,3 +1,8 @@
+// The device still validates support for the requested mode at admission.
+export function isReadOnlyMode(provider, mode) {
+  return mode === (provider === "zcode" ? "plan" : "read-only");
+}
+
 export function isWorkspaceDshModel(provider, model) {
   return (
     provider === "dsh" &&
