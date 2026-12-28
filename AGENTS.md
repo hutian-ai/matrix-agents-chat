@@ -1,32 +1,17 @@
-# matrix-team-chat
+# Matrix Agents Chat
 
-- Use official matrix-js-sdk and Synapse for rooms, identities, membership, messages and history.
-- This is an independent communication SDK, CLI and local web client, not a message engine, host transaction library or Agent Harness.
-- Develop normal product functionality in small stages based on real use cases. Keep room operations importable without local files, logging or CLI side effects; CLI commands call those same operations. Use product-oriented naming and runtime logs; keep stage progress in development records.
-- Matrix native permissions, history visibility and transaction IDs are authoritative. Never claim strict historical revocation, cross-device deduplication, immutable events, E2EE or host-transaction support.
-- Host owns business authorization, model execution, budgets and termination. Addressing never grants access or runs an agent.
-- hutian facts remain in its Docs Hub. Do not reconnect to hutian or touch its source/runtime/configuration.
-- TypeScript ESM, explicit .js imports, type-only imports; no enums or parameter properties.
-- Preserve private old-source snapshot and experiment evidence; do not maintain two production message engines.
-- Credentials only in private local files. Do not log config/raw SDK errors or reuse another application's credentials. Push or publication requires the user's authorization. Local commits normally follow the stage workflow below.
+Use the [SDK guide](docs/sdk.md) for room operations, [integration guide](docs/integration.md) for the optional execution host and [contribution guide](CONTRIBUTING.md) for build and verification commands. The package is `@hutian-ai/matrix-agents-chat`. Keep existing installation paths, service identifiers and local identities.
 
-## Incremental product delivery
+## Ownership
 
-- The user requested rebuilding this project in small stages and explicitly confirming each stage before the next. Read docs/development.md for the current stage and confirmation state.
-- Implement and verify the current authorized stage as usable product functionality, then report its behavior and limitations. Advance only after direct human confirmation in this chat; silence or a question does not advance the stage. Do not structure implementation as a tutorial or restrict explanations to one concept.
-- Keep the latest completed stage uncommitted so the user can review its diff. Only after the user explicitly authorizes the next stage, first create one local commit for the previous verified stage, then start the next stage. Include the stage number and result in the title; never mix the next stage into that commit. Keep credentials, private snapshots and runtime data excluded. Do not push without authorization.
-- Do not prebuild later stages or restore archived modules into the active project. Start services, connect cloud resources or invoke models only when required by the authorized current stage.
-- Preserve completed stages as private snapshots before changing them, and update the stage record after verification. Keep source/evidence and credential-containing state private.
-- The pre-rebuild archive and stage metadata are under .local/learning-replay/ (a historical directory name, not a teaching workflow). Existing private experiment databases, credentials and older snapshots remain in .local/ unchanged.
-- Keep delivery notes concise: explain what changed, how to use it, the observed verification result and material limitations.
+- Keep Matrix operations importable without CLI side effects, local files or logging. Use the official matrix-js-sdk and Synapse. CLI commands call the same operations. Use TypeScript ESM, explicit .js imports and type-only imports. Avoid enums and parameter properties.
+- Matrix owns membership, permission checks, history visibility and transaction IDs. Do not promise immutable events, strict historical revocation, E2EE, cross-device deduplication or host transactions.
+- The host application owns business grants, execution, budgets and termination. Addressing a member grants no access and does not start execution. Keep product rules and unrelated application configuration out of the SDK.
+- Keep the optional execution host in `host/`, its client in `./host-client` and the standalone UI in `examples/web`. Preserve the independent worker, connection identity, locks and original job and receipt hashes. Reconcile unknown results with the original operation. Never replay them automatically or promise recovery from arbitrary worker or device failures.
+- Keep credentials, evidence and private snapshots under ignored local paths. Preserve existing data and archives. Do not log raw SDK errors or configuration, reuse another application's credentials or restore a second message engine.
 
+## Delivery
 
-## Current delivery authorization (2026-11-04)
+Verify the shortest real use path for the authorized change. Start services or invoke external resources only when required. Summarize verified behavior and limits in [delivery records](docs/development.md). Keep private evidence and snapshots out of tracked files. Historical approvals apply only to the delivery they describe.
 
-The user explicitly authorized continuous completion of this project and pushing the finished source, superseding per-stage pauses for this delivery. They explicitly selected keeping GitHub private. Keep meaningful stage commits, complete real-use verification and push the existing repository without changing visibility. Do not publish npm, a public Release or an X post.
-
-The current product includes native Matrix communication, a local multi-room / multi-Agent web client, human-directed handoff, independent Docker setup, passwordless Application Service identity provisioning, CLI identity profiles and optional Harness Dock execution. Long-term collaboration, project management, memory and autonomous collaboration remain the responsibility of host applications such as Hutian OS.
-
-Web execution uses an independent host worker so web process failure does not close the Dock application connection. Preserve original job / receipt hashes; never replay an unknown execution. Worker / Dock failure still requires observing the original result and may be terminal; do not promise arbitrary process failures preserve model execution.
-
-- 2026-11-17：可选执行宿主正式实现移到 `host/`，独立网页前端仍在 `examples/web`。旧 examples 宿主文件仅兼容转发。新增宿主实现放在 host，不能恢复两份引擎；保留同级路径下的原 `.local` 身份/回执/锁和 worker 进程边界。宿主客户端通过 `./host-client` 子路径导出，host protocol 当前为 1。
+Leave the latest stage uncommitted for review. Once the user explicitly authorizes the next stage, commit only the previous verified stage locally with its stage and result in the title. Pushes, publication, visibility changes, releases and external posts require explicit authorization.
