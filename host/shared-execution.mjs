@@ -1,3 +1,4 @@
+import { driverFeature } from "@hutian-device/protocol/workspace-model";
 // The long-lived controller owns sessions across requests. Native work stays on its device.
 import { supportsTurnCheckpoint } from "@hutian-device/protocol";
 import { fork } from "node:child_process";
@@ -147,7 +148,9 @@ async function readExecutionState(query, shared) {
     const references = outputReferences(
       input.outputDirectory,
       original.result?.messages,
-      input.provider === "dsh" ? input.deliveryFile : undefined,
+      driverFeature(input.provider, "declaredOutput")
+        ? input.deliveryFile
+        : undefined,
     );
     return collectOutputs(peer, id.runId, root, references, query.onProgress);
   }

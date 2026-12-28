@@ -1,3 +1,4 @@
+import { driverFeature } from "@hutian-device/protocol/workspace-model";
 import { reservedWorkspaceModel } from "@hutian-device/protocol/workspace-model";
 import { readTurnUsage, supportsTurnCheckpoint } from "@hutian-device/protocol";
 import { appendActivityEvent, sealActivityPage } from "./activity-events.mjs";
@@ -975,7 +976,7 @@ export async function runExecution(argv, shared) {
     }
     admissionCall = "prepare";
     const job =
-      input.provider === "dsh" &&
+      driverFeature(input.provider, "declaredOutput") &&
       (await optionalRecord(resolve(directory, "job.json")));
     const workspaceOutput = Boolean(
       job && job.deliveryKeyHash && !job.originalDelivery,

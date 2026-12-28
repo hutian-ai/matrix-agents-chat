@@ -1,3 +1,4 @@
+import { driverFeature } from "@hutian-device/protocol/workspace-model";
 import { matrixTraffic } from "../matrix-traffic.js";
 import { readContextPage } from "../../src/context-history.js";
 import { roomDirectory, type DirectoryRoom } from "./room-directory.js";
@@ -1952,7 +1953,7 @@ async function main() {
         context.deliveryFile !== undefined &&
         (context.originalDelivery ||
           context.executionMode !== "task" ||
-          context.provider !== "dsh" ||
+          !driverFeature(context.provider, "declaredOutput") ||
           !/^[a-f0-9]{64}$/.test(context.deliveryKeyHash ?? "") ||
           typeof context.deliveryFile !== "string" ||
           !/^[a-zA-Z0-9_-]{1,140}\.md$/.test(context.deliveryFile))

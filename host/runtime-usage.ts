@@ -1,3 +1,4 @@
+import { driverFeature } from "@hutian-device/protocol/workspace-model";
 import { readTurnUsage, supportsTurnCheckpoint } from "@hutian-device/protocol";
 import { lstat, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -310,7 +311,7 @@ async function usageFor(row: UsageRequest, agent: AgentProfile) {
   }
   if (
     !usage &&
-    (job.provider === "zcode" || job.provider === "dsh") &&
+    driverFeature(job.provider, "usageRecovery") &&
     run?.state === "completed"
   ) {
     const extra = await stored(directory, "usage-recovery.json");

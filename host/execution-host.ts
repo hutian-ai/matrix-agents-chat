@@ -1,3 +1,4 @@
+import { driverFeature } from "@hutian-device/protocol/workspace-model";
 import { supportsTurnCheckpoint } from "@hutian-device/protocol";
 import { chatSessionKey } from "./chat-session.js";
 import { localRoot } from "../src/local-root.mjs";
@@ -290,7 +291,7 @@ export function hasModelLabel<
   T extends { provider?: unknown; model?: unknown; modelLabel?: unknown },
 >(value: T): value is T & { modelLabel: string } {
   return (
-    (value.provider === "doubao" ||
+    (driverFeature(value.provider, "opaqueIds") ||
       isWorkspaceDshModel(value.provider, value.model)) &&
     typeof value.model === "string" &&
     !!value.model.trim() &&
