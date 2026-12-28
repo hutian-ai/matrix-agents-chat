@@ -1,5 +1,7 @@
 // The long-lived controller owns sessions across requests. Native work stays on its device.
 import { fork } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { parentPort, workerData } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
 import { createServer, request } from "node:http";
 import { lstat, mkdir, readFile, rm, stat } from "node:fs/promises";
@@ -12,8 +14,9 @@ import { runExecution } from "./execution-runtime.mjs";
 import { recoverInputFiles } from "./input-files.mjs";
 import { collectOutputs, outputReferences } from "./output-transfer.mjs";
 import { runtimeInventory } from "./runtime-inventory.mjs";
+import { localRoot } from "../src/local-root.mjs";
 
-const directory = resolve(import.meta.dirname, "../.local/agent-host");
+const directory = resolve(localRoot, ".local/agent-host");
 const socketFile = resolve(
   process.env.HUTIAN_EXECUTION_SOCKET || resolve(directory, "agent-net.sock"),
 );
@@ -189,7 +192,9 @@ async function readExecutionState(query, shared) {
   return original;
 }
 
-async function modelRequest({ clientId, nodeId, request }, shared) {
+// Private application socket only. The workspace selects the registered
+// resource device. A tool argument can never choose a peer or an RPC method.
+async function resourceRequest({ clientId, nodeId, request }, shared) {
   if (!clientId || clientId !== shared.identity.clientId || !nodeId)
     throw Error("connection_identity_changed");
   const client = shared.connection;
@@ -197,17 +202,100 @@ async function modelRequest({ clientId, nodeId, request }, shared) {
   const peer = client.node(nodeId);
   if (!peer?.connected || !peer.daemonId) throw Error("device_offline");
   const daemonId = peer.daemonId;
-  const result = await peer.request(
-    "models.ollama",
-    request,
-    request.op === "tags" ? 5000 : 160000,
-  );
+  if (request.delivery) {
+    const recipient = client.node(request.delivery.nodeId);
+    // A client predating direct receipt support needs the normal API result.
+    if (!recipient?.connected || !(await supportsDelivery(recipient)))
+      delete request.delivery;
+  }
+  if (!peer.connected || peer.daemonId !== daemonId)
+    throw Error("connection_identity_changed");
+  const result = await peer.request("resources.hutian", request, 55_000);
   if (!peer.connected || client.node(nodeId)?.daemonId !== daemonId)
     throw Error("connection_identity_changed");
   return result;
 }
-function perform(path, args, shared) {
-  if (path === "/ollama") return modelRequest(args, shared);
+
+const deliveryPeers = new WeakMap();
+async function supportsDelivery(peer) {
+  const daemonId = peer.daemonId;
+  if (!daemonId) return false;
+  if (deliveryPeers.get(peer) === daemonId) return true;
+  const status = await peer
+    .request("resources.supported", {}, 2500)
+    .catch(() => null);
+  if (status?.resourceDelivery !== 1 || peer.daemonId !== daemonId)
+    return false;
+  deliveryPeers.set(peer, daemonId);
+  return true;
+}
+
+// Share only identical, outstanding metadata reads on one authenticated
+// session. No completed result or inference survives as a cache entry.
+const pendingModels = new WeakMap();
+const metadataBudget = new Map([
+  ["tags", 5000],
+  ["discover", 5500],
+  ["discoverAssistance", 12000],
+  ["capabilities", 12000],
+]);
+async function modelRequest({ clientId, nodeId, request }, shared, response) {
+  if (!clientId || clientId !== shared.identity.clientId || !nodeId)
+    throw Error("connection_identity_changed");
+  const budget = metadataBudget.get(request.op);
+  const deadlineAt =
+    Date.now() + (budget ?? (request.op === "similarity" ? 45000 : 160000));
+  const client = shared.connection;
+  await client.ready;
+  const peer = client.node(nodeId);
+  if (!peer?.connected || !peer.daemonId) throw Error("device_offline");
+  const timeoutMs = deadlineAt - Date.now();
+  if (timeoutMs <= 0 || response.destroyed)
+    throw Error("execution_unconfirmed");
+  const key =
+    budget && request.body === undefined ? JSON.stringify(request) : undefined;
+  let reads = pendingModels.get(peer);
+  if (key && !reads) pendingModels.set(peer, (reads = new Map()));
+  let entry = key && reads.get(key);
+  if (!entry) {
+    const abort = new AbortController();
+    const signal = AbortSignal.any([
+      abort.signal,
+      AbortSignal.timeout(timeoutMs),
+    ]);
+    const result = peer.request(
+      "models.ollama",
+      { ...request, requestId: randomUUID(), deadlineAt, timeoutMs },
+      timeoutMs,
+      signal,
+    );
+    entry = { abort, result, waiting: 0 };
+    if (key) reads.set(key, entry);
+  }
+  entry.waiting++;
+  let waiting = true;
+  const leave = () => {
+    if (!waiting) return;
+    waiting = false;
+    if (--entry.waiting === 0) {
+      if (key && reads.get(key) === entry) reads.delete(key);
+      entry.abort.abort();
+    }
+  };
+  response.once("close", leave);
+  try {
+    const result = await entry.result;
+    if (!peer.connected || client.node(nodeId) !== peer)
+      throw Error("connection_identity_changed");
+    return result;
+  } finally {
+    response.off("close", leave);
+    leave();
+  }
+}
+function perform(path, args, shared, response) {
+  if (path === "/ollama") return modelRequest(args, shared, response);
+  if (path === "/resource") return resourceRequest(args, shared);
   if (path === "/manage") return shared.manage(args);
   if (path === "/read") return readExecutionState(args, shared);
   return runExecution(args, shared);
@@ -256,19 +344,31 @@ function callOwner(path, args) {
   });
 }
 
-async function ownConnection() {
+// Account workers inherit neither a process-wide relay address nor the
+// installation's controller credentials. Only the API opens this worker.
+async function ownConnection(account) {
   checkSocket();
-  process.umask(0o077);
+  if (!account) process.umask(0o077);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const release = await lockfile.lock(directory, {
     stale: 10000,
     update: 2000,
   });
   await recoverInputFiles(directory);
-  const shared = await startController(resolve(directory, "agent-net"), {
-    port: Number(process.env.HUTIAN_AGENT_NET_PORT || 3358),
-    address: process.env.HUTIAN_AGENT_NET_URL,
-  });
+  // Only the host selects data-path discovery. Neither a task nor an
+  // invitation can provide an address, a STUN server or a listening port.
+  const direct = process.env.HUTIAN_AGENT_NET_DIRECT;
+  const shared = await startController(
+    resolve(directory, "agent-net", ...(account ? [account.grant] : [])),
+    account
+      ? { port: 0, direct }
+      : {
+          port: Number(process.env.HUTIAN_AGENT_NET_PORT || 3358),
+          address: process.env.HUTIAN_AGENT_NET_URL,
+          direct,
+        },
+  );
+  const activation = new AbortController();
   let inFlight = 0,
     closing = false;
   const server = createServer(async (req, res) => {
@@ -276,12 +376,17 @@ async function ownConnection() {
     try {
       if (
         req.method !== "POST" ||
-        !["/run", "/read", "/manage", "/ollama"].includes(req.url)
+        !["/run", "/read", "/manage", "/resource", "/ollama"].includes(req.url)
       )
         throw new Error("invalid_request");
       req.setEncoding("utf8");
       let body = "";
-      const limit = req.url === "/ollama" ? 1536 * 1024 : 131072;
+      const limit =
+        req.url === "/ollama"
+          ? 1536 * 1024
+          : req.url === "/resource"
+            ? 1024 * 1024
+            : 131072;
       let bytes = 0;
       for await (const chunk of req) {
         body += chunk;
@@ -304,8 +409,10 @@ async function ownConnection() {
           res.write(JSON.stringify(progress) + "\n");
         };
       }
-      res.end(JSON.stringify(await perform(req.url, argv, shared)));
+      const result = await perform(req.url, argv, shared, res);
+      if (!res.destroyed) res.end(JSON.stringify(result));
     } catch (error) {
+      if (res.destroyed) return;
       const reason = readErrors.has(error.message)
         ? error.message
         : "execution_unconfirmed";
@@ -323,6 +430,7 @@ async function ownConnection() {
   }
   function shutdown() {
     closing = true;
+    activation.abort();
     if (inFlight) return;
     server.close(async () => {
       try {
@@ -346,6 +454,19 @@ async function ownConnection() {
     server.once("error", fail);
     server.listen(socketPath, ok);
   });
+  shared.connection.activate(activation.signal);
+  if (account) {
+    const { endpoint } = await shared.manage({ kind: "status" });
+    const url = new URL("http://" + endpoint);
+    if (url.hostname !== "127.0.0.1" || !url.port)
+      throw Error("invalid_account_controller");
+    parentPort.once("message", shutdown);
+    parentPort.postMessage({
+      identity: shared.identity,
+      port: Number(url.port),
+    });
+    return;
+  }
   process.once("disconnect", shutdown);
   process.once("SIGTERM", shutdown);
   if (!process.connected) shutdown();
@@ -393,6 +514,15 @@ async function useConnection(path, args) {
 export const runSharedExecution = (args) => useConnection("/run", args);
 export const readExecution = (query) => useConnection("/read", query);
 export const executionIdentity = () => readExecution({ kind: "identity" });
+if (parentPort && workerData?.mode === "account-execution") {
+  if (
+    !process.env.HUTIAN_CHAT_HOME ||
+    !process.env.HUTIAN_EXECUTION_SOCKET ||
+    !/^[a-f0-9]{64}$/.test(workerData.grant)
+  )
+    throw Error("invalid_account_controller");
+  await ownConnection(workerData);
+}
 if (
   process.argv[1] === fileURLToPath(import.meta.url) &&
   process.argv[2] === "--owner" &&

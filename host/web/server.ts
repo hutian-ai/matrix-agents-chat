@@ -10,6 +10,7 @@ import {
   type GroupSource,
 } from "./group-history.js";
 import { watch } from "node:fs";
+import { parentPort } from "node:worker_threads";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { access, readdir, readFile, stat } from "node:fs/promises";
@@ -26,6 +27,7 @@ import {
 } from "matrix-js-sdk";
 import { staticMiddleware } from "srvx/static";
 import { loadLocalClient, loadLocalRoom } from "../../src/local.js";
+import { localRoot as root } from "../../src/local-root.mjs";
 import {
   readHistory,
   readHistoryThrough,
@@ -88,7 +90,17 @@ import {
 } from "../chat-files.js";
 
 async function main() {
-  const root = resolve(import.meta.dirname, "../..");
+  // An embedded host has a private, pre-provisioned identity directory.
+  // It never listens for HTTP traffic or opens a second device controller.
+  const embedded = process.env.HUTIAN_CHAT_TRANSPORT === "worker";
+  if (
+    embedded &&
+    (!parentPort ||
+      !process.env.HUTIAN_CHAT_HOME ||
+      !process.env.HUTIAN_EXECUTION_SOCKET ||
+      process.env.HUTIAN_CHAT_API_ONLY !== "1")
+  )
+    throw Error("missing_worker_binding");
   const environment = await loadDotenv({
     cwd: root,
     fileName: ".local/web.env",
@@ -101,10 +113,11 @@ async function main() {
   const origin = `http://127.0.0.1:${configuration.WEB_PORT}`;
   const host = new URL(origin).host;
   const directory = resolve(root, ".local/web-dist");
-  await access(resolve(directory, "index.html"));
+  const apiOnly = process.env.HUTIAN_CHAT_API_ONLY === "1";
+  if (!apiOnly) await access(resolve(directory, "index.html"));
   const human = await loadLocalClient();
   let agents = await loadAgentProfiles();
-  const defaultRoomId = await loadLocalRoom(human);
+  const defaultRoomId = embedded ? undefined : await loadLocalRoom(human);
   for (const agent of agents) {
     if (
       human.getSafeUserId() === agent.client.getSafeUserId() ||
@@ -507,11 +520,23 @@ async function main() {
     )
       return { agent: publicAgent(registered) };
     try {
-      const agent = await ensureManagedAgent({
-        id: body.id,
-        name,
-        description: body.description,
-      });
+      const agent = embedded
+        ? (await loadAgentProfiles(body.id))[0]
+        : await ensureManagedAgent({
+            id: body.id,
+            name,
+            description: body.description,
+          });
+      if (
+        !agent ||
+        agent.name !== name ||
+        agent.description !== body.description ||
+        agent.client.getHomeserverUrl() !== human.getHomeserverUrl() ||
+        agent.client.getSafeUserId() === human.getSafeUserId() ||
+        (registered &&
+          registered.client.getSafeUserId() !== agent.client.getSafeUserId())
+      )
+        throw new Error("identity_mismatch");
       // Concurrent registrations of different members must both stay visible.
       agents = [...agents.filter((profile) => profile.id !== agent.id), agent];
       byUserId.set(agent.client.getSafeUserId(), agent);
@@ -903,6 +928,32 @@ async function main() {
     }
   }
 
+  if (embedded)
+    app.post("/api/rooms/direct", async (event) => {
+      const body = await readBody<{ agentId: string; transactionId: string }>(
+        event,
+      );
+      if (!body || !/^[0-9a-f-]{36}$/.test(body.transactionId))
+        return reject(400, "无效的房间编号。");
+      const agent = configuredAgent(body.agentId);
+      try {
+        const { room_id: id } = await human.getRoomIdForAlias(
+          `#web-${body.transactionId}:${human.getDomain()}`,
+        );
+        await requireRoom(id);
+        const members = await human.getJoinedRoomMembers(id);
+        if (
+          !Object.hasOwn(members.joined, agent.client.getSafeUserId()) ||
+          Object.keys(members.joined).length !== 2
+        )
+          reject(403, "此房间不属于所选成员。");
+        return { roomId: id };
+      } catch (error) {
+        if (error instanceof MatrixError && error.errcode === "M_NOT_FOUND")
+          return { roomId: null };
+        throw error;
+      }
+    });
   app.post("/api/rooms", async (event) => {
     const body = await readBody<{
       name?: unknown;
@@ -2710,11 +2761,48 @@ async function main() {
   }
   setInterval(pump, 3000).unref();
   app.all("/api/**", () => reject(404, "接口不存在。"));
-  const assets = staticMiddleware({ dir: directory, dotfiles: false });
-  app.all("/**", (event) =>
-    assets(event.req, () => new Response("Not found", { status: 404 })),
-  );
+  if (!apiOnly) {
+    const assets = staticMiddleware({ dir: directory, dotfiles: false });
+    app.all("/**", (event) =>
+      assets(event.req, () => new Response("Not found", { status: 404 })),
+    );
+  }
 
+  if (embedded && parentPort) {
+    const port = parentPort;
+    const pending = new Map<string, AbortController>();
+    port.on("message", async ({ id, path, body, cancel }) => {
+      if (cancel) return pending.get(id)?.abort();
+      const request = new AbortController();
+      pending.set(id, request);
+      try {
+        const url = new URL(path, origin);
+        if (url.origin !== origin || !url.pathname.startsWith("/api/"))
+          throw Error("invalid_host_path");
+        const result = await app.fetch(
+          new Request(url, {
+            method: body === undefined ? "GET" : "POST",
+            headers: { host, origin, "content-type": "application/json" },
+            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+            signal: request.signal,
+          }),
+        );
+        port.postMessage({
+          id,
+          status: result.status,
+          pending: result.headers.get("x-matrix-membership-pending") === "1",
+          seconds: Number(result.headers.get("retry-after")),
+          ...(result.ok ? { value: await result.json() } : {}),
+        });
+      } catch {
+        port.postMessage({ id, status: 503 });
+      } finally {
+        pending.delete(id);
+      }
+    });
+    port.postMessage({ ready: true });
+    return;
+  }
   const server = serve(app, {
     hostname: "127.0.0.1",
     port: configuration.WEB_PORT,
