@@ -19,6 +19,7 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, posix, resolve, win32 } from "node:path";
 import { parseArgs } from "node:util";
+import { isMainThread } from "node:worker_threads";
 import { randomUUID, createHash } from "node:crypto";
 import writeFileAtomic from "write-file-atomic";
 import { missingLaunchPath } from "./runtime-failure.mjs";
@@ -38,7 +39,9 @@ async function optionalRecord(path) {
 }
 
 export async function runExecution(argv, shared) {
-  process.umask(0o077);
+  // Account controllers share the API process. Worker threads cannot set
+  // its umask. Private files and directories use explicit modes below.
+  if (isMainThread) process.umask(0o077);
   const {
     positionals: [command],
     values,
