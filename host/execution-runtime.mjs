@@ -1,4 +1,4 @@
-import { readTurnUsage } from "@hutian-device/protocol";
+import { readTurnUsage, supportsTurnCheckpoint } from "@hutian-device/protocol";
 import { appendActivityEvent, sealActivityPage } from "./activity-events.mjs";
 import { prepareInputs } from "./input-files.mjs";
 import {
@@ -361,7 +361,7 @@ export async function runExecution(argv, shared) {
         link.runId !== values["run-id"] ||
         link.previous !== prior ||
         attempt !== resolve(directory, "attempts", link.runId) ||
-        values.provider !== "codex" ||
+        !supportsTurnCheckpoint(values.provider) ||
         !values["session-key"] ||
         ![prior, link.runId].includes(previous.attemptId ?? previous.runId)
       )
@@ -757,7 +757,7 @@ export async function runExecution(argv, shared) {
           ...(prior ? { attemptId: input.runId } : {}),
         };
         await atomic(sessionPath, sessionRecord);
-        if (input.provider === "codex")
+        if (supportsTurnCheckpoint(input.provider))
           await atomic(resolve(attempt, "checkpoint.json"), {
             ...identity,
             clientId,

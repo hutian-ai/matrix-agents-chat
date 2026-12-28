@@ -1,4 +1,4 @@
-import { readTurnUsage } from "@hutian-device/protocol";
+import { readTurnUsage, supportsTurnCheckpoint } from "@hutian-device/protocol";
 import { lstat, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { HostRequestIdentity } from "../src/host-client.js";
@@ -228,7 +228,7 @@ async function usageFor(row: UsageRequest, agent: AgentProfile) {
   )
     return;
   const attempt = await currentAttempt(directory, runId);
-  if (attempt.link && job.provider !== "codex") return;
+  if (attempt.link && !supportsTurnCheckpoint(job.provider)) return;
 
   // A terminal status can supersede the original response. A dropped
   // connection may leave only a verified subtotal on the device or host.

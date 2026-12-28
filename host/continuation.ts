@@ -1,4 +1,4 @@
-import { readOnlyMode } from "@hutian-device/protocol";
+import { readOnlyMode, supportsTurnCheckpoint } from "@hutian-device/protocol";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -149,7 +149,8 @@ async function submit(directory: string, job: Job, link: Link, retry: boolean) {
     previous.result?.runId !== link.previous ||
     !previous.result?.turnId ||
     input.runId !== job.runId ||
-    input.provider !== "codex" ||
+    input.provider !== job.provider ||
+    !supportsTurnCheckpoint(input.provider) ||
     source.runId !== link.previous ||
     source.nodeId !== job.nodeId ||
     !source.logicalKey
@@ -165,7 +166,7 @@ async function submit(directory: string, job: Job, link: Link, retry: boolean) {
     "--run-id",
     link.runId,
     "--provider",
-    "codex",
+    input.provider,
     "--continue-from",
     link.previous,
     "--session-key",
@@ -192,7 +193,7 @@ async function submit(directory: string, job: Job, link: Link, retry: boolean) {
   const observation = JSON.parse(result.stdout);
   if (
     observation.runId !== link.runId ||
-    observation.provider !== "codex" ||
+    observation.provider !== input.provider ||
     (observation.result && observation.result.runId !== link.runId)
   )
     throw new Error("receipt_identity_conflict");
@@ -274,7 +275,7 @@ export async function observeJob(directory: string, job: Job, resume: boolean) {
     }
   }
   const snapshot = await readExecution({ ...query, kind: "status" });
-  if (job.provider !== "codex" || snapshot?.state !== "cancelled")
+  if (!supportsTurnCheckpoint(job.provider) || snapshot?.state !== "cancelled")
     return project(snapshot);
   const marker = await read<{ runId: string; before: string; after: string }>(
     folder,
@@ -290,7 +291,7 @@ export async function observeJob(directory: string, job: Job, resume: boolean) {
     marker.before !== point.daemonId ||
     !marker.after ||
     marker.before === marker.after ||
-    point.provider !== "codex" ||
+    point.provider !== job.provider ||
     point.nodeId !== job.nodeId ||
     result?.state !== "cancelled" ||
     result.runId !== runId ||

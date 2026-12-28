@@ -1,4 +1,5 @@
 // The long-lived controller owns sessions across requests. Native work stays on its device.
+import { supportsTurnCheckpoint } from "@hutian-device/protocol";
 import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { parentPort, workerData } from "node:worker_threads";
@@ -155,7 +156,7 @@ async function readExecutionState(query, shared) {
     // Preserve evidence of an abandoned running row BEFORE that transition.
     // A normal cancel, transport error or timeout already has a result.
     if (
-      original.provider === "codex" &&
+      supportsTurnCheckpoint(original.provider) &&
       !original.result &&
       peer.daemonId &&
       !original.detailsExpired &&

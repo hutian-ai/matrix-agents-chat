@@ -1,3 +1,4 @@
+import { supportsTurnCheckpoint } from "@hutian-device/protocol";
 import { chatSessionKey } from "./chat-session.js";
 import { localRoot } from "../src/local-root.mjs";
 
@@ -1263,7 +1264,7 @@ export async function runHostRequest(args: {
         executionStates.has(response.state) &&
         (response.attemptId === undefined ||
           (action === "status" &&
-            job.provider === "codex" &&
+            supportsTurnCheckpoint(job.provider) &&
             response.attemptId ===
               (await currentAttempt(directory, job.runId)).runId)) &&
         (job.provider === undefined || response.provider === job.provider) &&
