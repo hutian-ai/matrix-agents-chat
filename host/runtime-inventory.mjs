@@ -1,3 +1,11 @@
+export function isWorkspaceDshModel(provider, model) {
+  return (
+    provider === "dsh" &&
+    typeof model === "string" &&
+    /^hutian-dsh:[0-9a-f]{32}$/.test(model)
+  );
+}
+
 // Only public inventory; never opens a second connection for an active owner.
 export async function runtimeInventory(client, nodeId) {
   const nodes = client

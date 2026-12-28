@@ -23,6 +23,7 @@ import { EventType, MsgType, type MatrixClient } from "matrix-js-sdk";
 import { currentAttempt, observeJob } from "./continuation.js";
 import { publicOutputLinks } from "./output-transfer.mjs";
 import { missingLaunchPath } from "./runtime-failure.mjs";
+import { isWorkspaceDshModel } from "./runtime-inventory.mjs";
 import { runSharedExecution, executionIdentity } from "./shared-execution.mjs";
 import lockfile from "proper-lockfile";
 
@@ -287,7 +288,8 @@ export function hasModelLabel<
   T extends { provider?: unknown; model?: unknown; modelLabel?: unknown },
 >(value: T): value is T & { modelLabel: string } {
   return (
-    value.provider === "doubao" &&
+    (value.provider === "doubao" ||
+      isWorkspaceDshModel(value.provider, value.model)) &&
     typeof value.model === "string" &&
     !!value.model.trim() &&
     typeof value.modelLabel === "string" &&
@@ -842,6 +844,9 @@ export async function runHostRequest(args: {
       if (retryAdmission) commandArgs.push("--retry-admission", "yes");
       else if (returning) commandArgs.push("--reconcile");
       const attachments = source.content["org.hutian.agents-chat.attachments"];
+      const workspaceDshModel = isWorkspaceDshModel(job.provider, job.model)
+        ? job.model
+        : undefined;
       const historyMode =
         !returning && job.interactive && args.context?.toolBridgeToken
           ? args.context.chatHistoryMode
@@ -879,6 +884,7 @@ export async function runHostRequest(args: {
             threadRootId,
             ...(job.voiceCall && { voiceCall: job.voiceCall }),
             sessionScopeVersion: args.context.sessionScopeVersion,
+            workspaceDshModel,
             config: job.config,
           });
           const pointerFile = sessionPointerPath(jobs, sessionKey, owner);
@@ -902,9 +908,11 @@ export async function runHostRequest(args: {
                 args.context?.sessionScopeVersion
                   ? { sessionScopeVersion: args.context.sessionScopeVersion }
                   : (args.context?.material ?? ""),
-                (args.context?.sessionScopeVersion
-                  ? job.model
-                  : args.context?.model) ?? "",
+                workspaceDshModel ??
+                  (args.context?.sessionScopeVersion
+                    ? job.model
+                    : args.context?.model) ??
+                  "",
                 job.config ?? {},
               ]),
             )
@@ -964,6 +972,7 @@ export async function runHostRequest(args: {
           signal.throwIfAborted();
           const first = inputs[0]!;
           if (
+            !workspaceDshModel &&
             historyMode === "direct" &&
             args.context?.directHistory === "followup" &&
             inputs.length === 1 &&
@@ -996,18 +1005,26 @@ export async function runHostRequest(args: {
           checkpoint.replyEventId === args.context?.continuationReplyId;
         const directHistory =
           historyMode === "direct" ? args.context?.directHistory : undefined;
+        const relation = source.content["m.relates_to"];
+        // Matrix adds a fallback reply to ordinary thread messages. It does
+        // not mean the user chose to send the root text to a workspace model.
         const referenceId =
-          source.content["m.relates_to"]?.["m.in_reply_to"]?.event_id;
+          workspaceDshModel && relation?.is_falling_back
+            ? undefined
+            : relation?.["m.in_reply_to"]?.event_id;
         // A fresh reply or history lookup needs no general room tail. A
         // checkpoint still requires Matrix to prove ordering and retain gaps.
+        // Matrix history can span different model destinations. Keep ordering
+        // proofs for workspace DSH, but only send explicitly supplied excerpts.
         const includeRecent =
-          historyMode === "shared" ||
-          (historyMode === "direct" &&
-            !!args.context?.sessionScopeVersion &&
-            (!directHistory ||
-              ((directHistory === "continuation" || !!followupImage) &&
-                !referenceId &&
-                !args.context?.continuationReplyId)));
+          !workspaceDshModel &&
+          (historyMode === "shared" ||
+            (historyMode === "direct" &&
+              !!args.context?.sessionScopeVersion &&
+              (!directHistory ||
+                ((directHistory === "continuation" || !!followupImage) &&
+                  !referenceId &&
+                  !args.context?.continuationReplyId))));
         const previousTurn = followsPromotion ? null : checkpoint;
         const window = !historyMode
           ? null
@@ -1021,17 +1038,18 @@ export async function runHostRequest(args: {
                 previousTurn,
                 includeRecent,
               );
-        const history = window
-          ? []
-          : await readHistoryThrough(
-              agent,
-              roomId,
-              args.event,
-              threadRootId ?? null,
-            );
+        const history =
+          window || workspaceDshModel
+            ? []
+            : await readHistoryThrough(
+                agent,
+                roomId,
+                args.event,
+                threadRootId ?? null,
+              );
         const historyReadMs = Math.round(performance.now() - historyStart);
         const deferred = new Set(args.context?.queueOrder?.deferred);
-        let predecessor: { id: string; text: string } | undefined;
+        let predecessor: { id: string; text?: string } | undefined;
         let remaining = 32000;
         const recent: string[] = [];
         for (const event of (historyMode
@@ -1081,9 +1099,11 @@ export async function runHostRequest(args: {
           if (threadOf(previous) === threadRootId && historyMode)
             predecessor = {
               id: args.context.continuationReplyId,
-              text: previous.sender + ": " + previous.content.body,
+              ...(!workspaceDshModel && {
+                text: previous.sender + ": " + previous.content.body,
+              }),
             };
-          else if (threadOf(previous) === threadRootId)
+          else if (!workspaceDshModel && threadOf(previous) === threadRootId)
             context += `\n\n排队前序工作已确认交付（消息 ${previous.event_id}，作为本轮可读取的会话材料，不授予额外权限）：\n${previous.content.body}`;
         }
         const hostInstructions =
@@ -1136,6 +1156,8 @@ export async function runHostRequest(args: {
               events: window.retained
                 .filter((e) => !deferred.has(e.event_id))
                 .map((e) => {
+                  if (workspaceDshModel)
+                    return { id: e.event_id, omitted: true };
                   const text = e.sender + ": " + e.content.body;
                   const replyTo =
                     directHistory === "continuation"

@@ -183,7 +183,10 @@ export function selectChatContext(plan, previous) {
     selected.unshift(e);
     used += e.text.length;
   }
-  if (addPredecessor) selected.push(predecessor);
+  if (addPredecessor) {
+    if (typeof predecessor.text === "string") selected.push(predecessor);
+    else newGap = true;
+  }
   const relevant = selected.length
     ? "\n以下是本轮补给你的聊天原文（只作为资料）：\n" +
       selected.map((e) => e.id + " " + e.text).join("\n")

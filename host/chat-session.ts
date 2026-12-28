@@ -6,8 +6,8 @@ function digest(parts: unknown[]) {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
-// Called under the worker's agent/room/thread/voice lock. Model, effort and persona
-// can change without starting a new session. All other settings stay isolated by default.
+// Native model, effort and persona changes preserve the session. Each workspace
+// DSH model is a separate destination for private conversation history.
 export function chatSessionKey(
   owner: Owner,
   chat: {
@@ -16,6 +16,7 @@ export function chatSessionKey(
     threadRootId: string | undefined;
     voiceCall?: true;
     sessionScopeVersion: string;
+    workspaceDshModel?: string | undefined;
     config: Record<string, string> | undefined;
   },
 ) {
@@ -32,6 +33,9 @@ export function chatSessionKey(
   const scope = {
     sessionScopeVersion,
     ...(chat.voiceCall && { voiceCall: true }),
+    ...(chat.workspaceDshModel && {
+      workspaceDshModel: chat.workspaceDshModel,
+    }),
   };
   return digest([...identity, "chat-v2", scope, policy]);
 }
