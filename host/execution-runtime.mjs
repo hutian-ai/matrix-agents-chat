@@ -1,3 +1,4 @@
+import { reservedWorkspaceModel } from "@hutian-device/protocol/workspace-model";
 import { readTurnUsage, supportsTurnCheckpoint } from "@hutian-device/protocol";
 import { appendActivityEvent, sealActivityPage } from "./activity-events.mjs";
 import { prepareInputs } from "./input-files.mjs";
@@ -951,8 +952,8 @@ export async function runExecution(argv, shared) {
     if (inventory.daemonId !== boot || provider?.status !== "ready")
       throw new Error("provider_unavailable");
     if (
-      input.model?.startsWith("hutian-dsh:") ||
-      values.model?.startsWith("hutian-dsh:")
+      reservedWorkspaceModel(input.model) ||
+      reservedWorkspaceModel(values.model)
     ) {
       if (
         !isWorkspaceDshModel(input.provider, input.model) ||

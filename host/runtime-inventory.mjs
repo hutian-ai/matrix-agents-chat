@@ -5,13 +5,7 @@ export function isReadOnlyMode(provider, mode) {
   return !!expected && mode === expected;
 }
 
-export function isWorkspaceDshModel(provider, model) {
-  return (
-    provider === "dsh" &&
-    typeof model === "string" &&
-    /^hutian-dsh:[0-9a-f]{32}$/.test(model)
-  );
-}
+export { workspaceModelFor as isWorkspaceDshModel } from "@hutian-device/protocol/workspace-model";
 
 // Only public inventory; never opens a second connection for an active owner.
 export async function runtimeInventory(client, nodeId) {
