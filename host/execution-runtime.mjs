@@ -1160,6 +1160,7 @@ export async function runExecution(argv, shared) {
       ...identity,
       state: state.state,
       submission: unconfirmed ? "unconfirmed" : "not_submitted",
+      ...(nativeStarted && { nativeStarted: true }),
       error: failureCode,
       ...(busy && code === "device_busy" && capacity ? { capacity } : {}),
     };

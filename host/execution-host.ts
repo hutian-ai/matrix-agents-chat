@@ -531,6 +531,8 @@ export async function inspectHostRequest(
           if (
             file === "run.stdout.json" &&
             state === "unknown" &&
+            // Only older pre-admission failures can be inferred from stderr.
+            !observation.nativeStarted &&
             observation.error === "execution_unconfirmed" &&
             observation.submission === "unconfirmed"
           ) {
