@@ -407,7 +407,9 @@ const main = defineCommand({
       if (!["setup", "up", "stop", "status", "doctor"].includes(args.action))
         throw new Error("UNKNOWN_ACTION");
       await mkdir(local, { recursive: true, mode: 0o700 });
-      const release = await lockfile.lock(local);
+      const release = await lockfile.lock(local, {
+        lockfilePath: resolve(local, "agents.json.lock"),
+      });
       try {
         const stack: Stack =
           args.action === "setup"

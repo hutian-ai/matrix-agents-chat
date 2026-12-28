@@ -112,6 +112,8 @@ export async function ensureManagedAgent(input: {
   const local = resolve(root, ".local");
   await mkdir(local, { recursive: true, mode: 0o700 });
   const release = await lockfile.lock(local, {
+    // Share the registry lock with local-stack even on a read-only host root.
+    lockfilePath: resolve(local, "agents.json.lock"),
     retries: { retries: 15, minTimeout: 50, maxTimeout: 500 },
   });
   try {
