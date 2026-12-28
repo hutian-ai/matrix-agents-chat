@@ -23,6 +23,7 @@ import { isMainThread } from "node:worker_threads";
 import { randomUUID, createHash } from "node:crypto";
 import writeFileAtomic from "write-file-atomic";
 import { missingLaunchPath } from "./runtime-failure.mjs";
+import { isWorkspaceDshModel } from "./runtime-inventory.mjs";
 import {
   collectOutputs,
   outputIssue,
@@ -262,13 +263,17 @@ export async function runExecution(argv, shared) {
     ["scope_changed", "caller_grant_scope_changed"],
   ]);
   let callerBridge;
-  async function callerRequest(body, readOnly = false) {
+  async function callerRequest(body, readOnly = false, signal) {
     const response = await fetch(callerBridge.url, {
       method: "POST",
       redirect: "error",
-      signal: AbortSignal.timeout(
-        body.action === "call" && body.name === "call_model" ? 240_000 : 60_000,
-      ),
+      signal:
+        signal ??
+        AbortSignal.timeout(
+          body.action === "call" && body.name === "call_model"
+            ? 240_000
+            : 60_000,
+        ),
       headers: {
         authorization: `Bearer ${callerBridge.token}`,
         "content-type": "application/json",
@@ -660,6 +665,7 @@ export async function runExecution(argv, shared) {
       boot = peer?.daemonId;
     if (!peer?.connected || !boot) throw new Error("runtime_unavailable");
     admissionCall = undefined;
+    let workspaceDshModel;
     const handleCallback = async (call, context) => {
       if (
         !active ||
@@ -668,6 +674,44 @@ export async function runExecution(argv, shared) {
         context.daemonId !== boot
       )
         throw new Error("callback_expired");
+      // Completions contain the full conversation. Never append them to the
+      // activity log, propagate raw parser errors or retry an uncertain POST.
+      if (call.kind === "dshCompletion") {
+        if (
+          !workspaceDshModel ||
+          admissionCall !== "execute" ||
+          prior ||
+          call.payload?.model !== workspaceDshModel ||
+          call.payload.body?.model !== workspaceDshModel
+        )
+          throw new Error("model_unavailable");
+        const request = {
+          action: "dshCompletion",
+          model: workspaceDshModel,
+          body: call.payload.body,
+        };
+        // Leave room for the callback envelope in a 2 MiB Agent-Net frame.
+        const limit = 1536 * 1024;
+        try {
+          if (Buffer.byteLength(JSON.stringify(request)) > limit)
+            throw new Error("dsh_completion_too_large");
+          // A model POST can be billable even if the device never sent ready.
+          // A later busy response must not put this run back into admission.
+          nativeStarted = true;
+          const result = await callerRequest(
+            request,
+            false,
+            AbortSignal.any([context.signal, AbortSignal.timeout(150_000)]),
+          );
+          if (Buffer.byteLength(JSON.stringify(result)) > limit)
+            throw new Error("dsh_completion_too_large");
+          return result;
+        } catch {
+          throw new Error("dsh_completion_unconfirmed");
+        }
+      }
+      if (call.kind === "toolCall" && call.payload?.action !== undefined)
+        throw new Error("caller_tool_unavailable");
       if (call.kind === "ready") {
         nativeStarted = true;
         if (
@@ -810,7 +854,7 @@ export async function runExecution(argv, shared) {
           bytes = 0;
         try {
           const result = await callerRequest(
-            { action: "call", ...call.payload },
+            { ...call.payload, action: "call" },
             readOnly,
           );
           succeeded = result.isError !== true;
@@ -906,6 +950,19 @@ export async function runExecution(argv, shared) {
       throw new Error("provider_installation_unavailable");
     if (inventory.daemonId !== boot || provider?.status !== "ready")
       throw new Error("provider_unavailable");
+    if (
+      input.model?.startsWith("hutian-dsh:") ||
+      values.model?.startsWith("hutian-dsh:")
+    ) {
+      if (
+        !isWorkspaceDshModel(input.provider, input.model) ||
+        input.model !== values.model ||
+        !callerBridge ||
+        provider.capabilities?.workspaceModels !== true
+      )
+        throw new Error("model_unavailable");
+      workspaceDshModel = input.model;
+    }
     if (typeof provider.capabilities?.steering === "boolean") {
       state.steeringSupported = provider.capabilities.steering;
       await persist();
@@ -1113,6 +1170,7 @@ export async function runExecution(argv, shared) {
           "runtime_unavailable",
           "provider_installation_unavailable",
           "provider_unavailable",
+          "model_unavailable",
           "session_identity_unconfirmed",
           "image_input_unsupported",
           "image_input_too_large",
