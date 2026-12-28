@@ -637,7 +637,7 @@ export async function runHostRequest(args: {
   let preparing: { job: Job; jobFile: string } | undefined;
   const signal = args.signal ?? new AbortController().signal;
   try {
-    const profile = args.agent ?? (await loadAgentProfiles())[0]!;
+    const profile = args.agent ?? (await selectAgent());
     if (!profile.hostConfigFile) throw new Error("HOST_NOT_CONFIGURED");
     const raw = await loadDotenv({
       cwd: localRoot,
@@ -1493,15 +1493,7 @@ export const main = defineCommand({
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
     try {
-      const profiles = await loadAgentProfiles();
-      const agent =
-        args.agent === undefined
-          ? profiles[0]!
-          : profiles.find((profile) => profile.id === args.agent);
-      if (!agent)
-        throw new HostRequestError(
-          "没有这个助手配置，请检查 .local/agents.json。",
-        );
+      const agent = await selectAgent(args.agent);
       const result = await runHostRequest({
         event: args.event,
         status: args.status,
@@ -1532,3 +1524,16 @@ if (
   import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 )
   await runMain(main);
+
+async function selectAgent(id?: string) {
+  const profiles = await loadAgentProfiles();
+  const matches =
+    id === undefined ? profiles : profiles.filter((p) => p.id === id);
+  if (matches.length !== 1)
+    throw new HostRequestError(
+      matches.length
+        ? "有多个助手配置，请用 --agent 指定唯一助手 ID。"
+        : "没有这个助手配置，请检查 .local/agents.json。",
+    );
+  return matches[0]!;
+}
