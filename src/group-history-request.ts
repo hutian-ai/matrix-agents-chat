@@ -137,8 +137,10 @@ export function groupHistorySubject(subject: string, room?: string) {
   if (at < 0 || (room && at !== text.lastIndexOf(room))) return false;
   const prefix = text.slice(0, at).trim();
   const tail = text.slice(at + (room?.length ?? 0)).trim();
-  const object = room ? "群" + tail : tail;
-  const english = room ? `group ${tail}` : tail;
+  // A classifier may be outside the room title. Evaluate *each* real
+  // title, so both "X" and "X群" matching the same request stay ambiguous.
+  const object = room && !tail.startsWith("群") ? "群" + tail : tail;
+  const english = room && !/^group\b/iu.test(tail) ? "group " + tail : tail;
   if (/^group\s+(?:chat|messages?|history)$/iu.test(english))
     return englishCommand.exec(prefix)?.[0] === prefix;
   if (
