@@ -66,13 +66,6 @@ export function groupHistoryRequest(message: string) {
     )
   )
     return;
-  // A casual mention of a group isn't a request for its history.
-  if (
-    !/(?:查|回顾|回看|回忆|找|翻|核对|确认|搜|看|总结|整理|复述|讨论了|聊了|说了|提到|发了|发过|讲了|记得|(?:什么|哪些).{0,6}(?:消息|讨论|发言|记录|内容)|(?:群里|群中|群内).{0,8}(?:什么|哪些|谁))|\b(?:search|find|check|show|recap|read|what|who|look up|summari[sz]e)\b/iu.test(
-      request,
-    )
-  )
-    return;
   const range = rollingWindow(request);
   if (!range) return;
   const dates = [
@@ -107,7 +100,19 @@ export function groupHistoryRequest(message: string) {
   // Omit a room name only for an entirely generic request. Additional
   // text can carry an unknown target and must not become a default room.
   const subject = times[0] ? remainder.replaceAll(times[0], " ") : remainder;
+  // Resolve the placeholder with the same full predicate used at the
+  // host. An unquoted name still requires the live room directory.
+  if (quoted.length && !groupHistorySubject(subject, "◇")) return;
   const generic = !quoted.length && groupHistorySubject(subject);
+  // A room title may require the live directory to delimit. Reject bare
+  // mentions without a history predicate before contacting that directory.
+  if (
+    !quoted.length &&
+    !generic &&
+    !historyPredicate(subject, true) &&
+    !englishCommand.test(subject.trim())
+  )
+    return;
   return {
     text,
     subject,
@@ -119,6 +124,9 @@ export function groupHistoryRequest(message: string) {
     duration: range.duration,
   };
 }
+
+const englishCommand =
+  /^(?:please\s+)?(?:search|find|check|show|read|recap|summarize|summarise)\b(?:\s+the\b)?/iu;
 
 // Parse the predicate and its object separately. The room placeholder is
 // supplied only after matching a real room, never by free-form caller input.
@@ -132,11 +140,9 @@ export function groupHistorySubject(subject: string, room?: string) {
   const object = room ? "群" + tail : tail;
   const english = room ? `group ${tail}` : tail;
   if (/^group\s+(?:chat|messages?|history)$/iu.test(english))
-    return /^(?:please\s+)?(?:search|find|check|show|read|recap|summarize|summarise)(?:\s+the)?$/iu.test(
-      prefix,
-    );
+    return englishCommand.exec(prefix)?.[0] === prefix;
   if (
-    !/^群(?:里|聊|内|中)?[\s的]*(?:消息|聊天记录|记录|讨论|发言|对话|历史|聊了什么|说了什么|有什么消息|讨论了什么)$/u.test(
+    !/^群(?:里|聊|内|中)?[\s的]*(?:消息|(?:群聊|聊天)?记录|讨论|发言|对话|历史|聊了什么|说了什么|有什么消息|讨论了什么)$/u.test(
       object,
     )
   )
@@ -144,13 +150,19 @@ export function groupHistorySubject(subject: string, room?: string) {
   // Parse a first-person request, polite imperative or question. Repeated
   // monosyllabic verbs have the same object. Unknown nouns, additional
   // addressees and unconsumed time modifiers never become a default room.
+  return historyPredicate(prefix, false, object);
+}
+
+function historyPredicate(prefix: string, allowName: boolean, object = "") {
   const predicate = prefix
     .replace(/^(?:(?:请|麻烦|帮我)\s*){0,2}(?:我(?:想|要))?/u, "")
     .replace(/(?:一下|在|最近|的|[\s，。])+$/u, "");
-  return (
-    !predicate ||
-    /^(?:([查找搜看翻])\1?|查询|搜索|回顾|回忆|总结|整理|核对|确认)$/u.test(
+  const verb =
+    /^(?:查询|搜索|回顾|回看|回忆|总结|整理|核对|确认|([查找搜看翻])\1?)/u.exec(
       predicate,
-    )
+    );
+  return (
+    (!predicate && /什么|哪些|谁/u.test(object)) ||
+    (!!verb && (allowName || verb[0] === predicate))
   );
 }
