@@ -37,12 +37,14 @@ export async function runtimeInventory(client, nodeId) {
           // The inventory request can establish a direct path.
           const route = peer.route;
           const rttMs = peer.rttMs;
+          const pathKind = route === "direct" ? peer.pathKind : undefined;
           return {
             ...node,
             inventory,
             ...(route === "direct" || route === "relay"
               ? { route, rttMs }
               : {}),
+            ...(pathKind === "lan" || pathKind === "nat" ? { pathKind } : {}),
           };
         } catch {
           const peer = client.node(node.nodeId);
