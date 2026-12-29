@@ -1,6 +1,7 @@
 import { driverFeature } from "@hutian-device/protocol/workspace-model";
 import { reservedWorkspaceModel } from "@hutian-device/protocol/workspace-model";
 import {
+  executionDelta,
   readCheckpointEvent,
   supportsTurnCheckpoint,
 } from "@hutian-device/protocol";
@@ -797,22 +798,18 @@ export async function runExecution(argv, shared) {
         // Caller-owned tools already have a scoped application grant. Approve only the exact
         // native MCP invocation we observed; unrelated native tools keep their existing policy.
         const nativeId = request.details?.toolCallId;
+        // Check the latest state for this ID. A completed call must not
+        // match an older in-progress event still in the history.
         const native = recent
-          .map((entry) => entry.payload)
+          .slice()
           .reverse()
-          .find(
-            (event) =>
-              (event?.type === "codex_event" &&
-                event.item?.type === "mcpToolCall" &&
-                event.item.id === nativeId &&
-                event.item.status === "inProgress") ||
-              (event?.type === "tool_call" &&
-                event.toolCallId === nativeId &&
-                event.status === "in_progress"),
-          );
-        const server = native?.item?.server ?? native?.rawInput?.server;
-        const tool = native?.item?.tool ?? native?.rawInput?.tool;
+          .map((entry) => executionDelta(entry.payload).call)
+          .find((call) => call && call.id === nativeId);
+        const { server, tool } = native ?? {};
         if (
+          native?.active &&
+          server &&
+          tool &&
           callerBridge &&
           server === input.tools?.name &&
           input.tools.definitions.some(
