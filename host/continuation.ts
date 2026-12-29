@@ -1,4 +1,9 @@
-import { readOnlyMode, supportsTurnCheckpoint } from "@hutian-device/protocol";
+import {
+  checkpointSettled,
+  matchesCheckpointTurn,
+  readOnlyMode,
+  supportsTurnCheckpoint,
+} from "@hutian-device/protocol";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -55,54 +60,6 @@ export async function currentAttempt(directory: string, root: string) {
   };
 }
 
-// A started operation without a terminal acknowledgement might already have
-// changed the world. Both the ACP and native projections must be settled.
-function settled(events: unknown[], threadId: string, turnId: string) {
-  let started = false;
-  const pending = new Set<string>();
-  for (const row of events) {
-    const e = row as {
-      type: string;
-      phase?: string;
-      kind?: string;
-      threadId?: string;
-      turnId?: string;
-      toolCallId?: string;
-      status?: string;
-      item?: { type: string; id: string; status?: string };
-      stage?: string;
-    };
-    if (e.phase === "final_answer") return false;
-    if (e.type === "codex_event" && e.kind === "turn_started") {
-      if (started || e.turnId !== turnId || e.threadId !== threadId)
-        return false;
-      started = true;
-    }
-    if (e.type === "tool_call") {
-      if (!e.toolCallId) return false;
-      const key = "call:" + e.toolCallId;
-      if (e.status === "completed") pending.delete(key);
-      else if (e.status) pending.add(key);
-    }
-    if (
-      e.type === "codex_event" &&
-      e.item &&
-      !["reasoning", "agentMessage", "userMessage", "plan"].includes(
-        e.item.type,
-      )
-    ) {
-      const key = "item:" + e.item.id;
-      if (!e.item.id) return false;
-      if (e.stage === "started") pending.add(key);
-      if (e.stage === "completed") {
-        if (e.item.status && e.item.status !== "completed") return false;
-        pending.delete(key);
-      }
-    }
-  }
-  return started && !pending.size;
-}
-
 async function stopped(directory: string) {
   const folder = resolve(directory, "commands");
   for (const name of await readdir(folder)) {
@@ -145,9 +102,10 @@ async function submit(directory: string, job: Job, link: Link, retry: boolean) {
     !previous ||
     previous.state !== "cancelled" ||
     previous.runId !== link.previous ||
-    previous.result?.threadId !== source.nativeId ||
+    previous.provider !== input.provider ||
+    source.provider !== input.provider ||
+    !matchesCheckpointTurn(input.provider, previous.result, source.nativeId) ||
     previous.result?.runId !== link.previous ||
-    !previous.result?.turnId ||
     input.runId !== job.runId ||
     input.provider !== job.provider ||
     !supportsTurnCheckpoint(input.provider) ||
@@ -295,10 +253,7 @@ export async function observeJob(directory: string, job: Job, resume: boolean) {
     point.nodeId !== job.nodeId ||
     result?.state !== "cancelled" ||
     result.runId !== runId ||
-    typeof result.turnId !== "string" ||
-    !result.turnId ||
-    !point.nativeId ||
-    result.threadId !== point.nativeId ||
+    !matchesCheckpointTurn(point.provider, result, point.nativeId) ||
     !Array.isArray(result.messages) ||
     result.messages.some((m) => m.phase === "final_answer") ||
     (await stopped(directory))
@@ -334,7 +289,12 @@ export async function observeJob(directory: string, job: Job, resume: boolean) {
   if (
     !history ||
     history.truncated ||
-    !settled(history.events, point.nativeId, result.turnId) ||
+    !checkpointSettled(
+      point.provider,
+      history.events,
+      result,
+      point.nativeId,
+    ) ||
     !(await sealInterruptedHistory(directory, runId, history.events))
   )
     return blocked;
