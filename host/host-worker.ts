@@ -935,9 +935,11 @@ export async function launchHostRequest(
     let pending: Queued[], running: Operation[], lastCreatedAt: number;
     for (;;) {
       release = await lockQueue();
-      const operations = await activeHostRequests();
+      const [operations, entries] = await Promise.all([
+        activeHostRequests(),
+        queueEntries(),
+      ]);
       if (operations.some(registered)) return;
-      const entries = await queueEntries();
       lastCreatedAt = entries.length ? positionOf(entries.at(-1)!) : 0;
       const existing = entries.findLast(registered);
       if (existing && (!resumeOnly || existing.state !== "dispatched")) return;
@@ -1015,6 +1017,14 @@ function spawnWorker() {
 
 let idle: ReturnType<typeof spawnWorker> | undefined;
 let expiry: NodeJS.Timeout | undefined;
+let keepStandby = false;
+
+// A dedicated chat server preloads at most one unassigned process. Embedded
+// hosts keep their on-demand expiry, so each tenant need not reserve a process.
+export function startHostStandby() {
+  keepStandby = true;
+  prepareHostWorker();
+}
 
 export function prepareHostWorker() {
   if (idle?.connected) {
@@ -1031,6 +1041,7 @@ export function prepareHostWorker() {
     };
     child.once("error", forget);
     child.once("exit", forget);
+    if (keepStandby) return;
     expiry = setTimeout(() => {
       if (idle !== child) return;
       forget();
@@ -1053,10 +1064,12 @@ async function launchWorker(operation: Operation) {
     child.send(operation.id, (error) => {
       if (error) failed = true;
     });
+    if (keepStandby) setImmediate(prepareHostWorker).unref();
     // After handing off an id, never start a replacement on an uncertain result.
     return () => failed || child.exitCode !== null || child.signalCode !== null;
   }
 
+  if (keepStandby && operation.context?.interactive) prepareHostWorker();
   const log = await open(resolve(directory, `${operation.id}.log`), "a", 0o600);
   try {
     const child = x(

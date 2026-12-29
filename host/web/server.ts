@@ -61,6 +61,7 @@ import {
   launchHostRequest,
   queueEntries,
   prepareHostWorker,
+  startHostStandby,
   pumpHostQueue,
   changeQueuedRequest,
   insertQueuedRequest,
@@ -2716,6 +2717,7 @@ async function main() {
         }
       });
   }
+  if (!embedded) startHostStandby();
   setInterval(pump, 3000).unref();
   app.all("/api/**", () => reject(404, "接口不存在。"));
   if (!apiOnly) {
