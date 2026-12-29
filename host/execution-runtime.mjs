@@ -973,11 +973,14 @@ export async function runExecution(argv, shared) {
       await persist();
     }
     admissionCall = "prepare";
-    const job =
-      driverFeature(input.provider, "declaredOutput") &&
-      (await optionalRecord(resolve(directory, "job.json")));
+    // Continuations and retries use the original device binding.
+    const job = await optionalRecord(resolve(directory, "job.json"));
+    const directoryBinding = job?.directoryBinding;
     const workspaceOutput = Boolean(
-      job && job.deliveryKeyHash && !job.originalDelivery,
+      driverFeature(input.provider, "declaredOutput") &&
+      job &&
+      job.deliveryKeyHash &&
+      !job.originalDelivery,
     );
     const deliveryFile =
       workspaceOutput && job.runId === input.runId
@@ -992,10 +995,14 @@ export async function runExecution(argv, shared) {
           runId: input.runId,
           ...(files.length ? { purpose: "attachment" } : {}),
           ...(workspaceOutput ? { workspaceOutput: true } : {}),
+          ...(directoryBinding && { directoryBinding }),
           ...(input.sessionKey ? { sessionKey: input.sessionKey } : {}),
           files,
         }),
     );
+    // An older transport can silently discard a new preparation field.
+    if (directoryBinding && prepared.directoryBinding !== directoryBinding)
+      throw Error("task_directory_unavailable");
     admissionCall = undefined;
     if (paths.length && !prepared.inputDirectory)
       throw Error("invalid_attachment");
@@ -1155,6 +1162,7 @@ export async function runExecution(argv, shared) {
         "configuration_unavailable",
         "codex_session_account_changed",
         "execution_not_prepared",
+        "task_directory_unavailable",
         "invalid_attachment",
         "file_limits_exceeded",
         "resource_exhausted:managed_state_bytes",

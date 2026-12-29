@@ -1843,6 +1843,7 @@ async function main() {
               "material",
               "employmentMaterial",
               "sessionScopeVersion",
+              "directoryBinding",
               "chatHistoryMode",
               "historyBlocked",
               "directHistory",
@@ -1873,6 +1874,17 @@ async function main() {
       )
         reject(400, "执行上下文格式有误。");
       context = body.context as HostContext;
+      if (
+        context.directoryBinding !== undefined &&
+        (!/^[a-f0-9]{64}$/.test(context.directoryBinding) ||
+          context.chatHistoryMode !== "direct" ||
+          !context.sessionScopeVersion ||
+          !context.nodeId ||
+          context.voiceCall ||
+          room.parentRoomId ||
+          threadOf(source))
+      )
+        reject(400, "工作目录绑定与当前私聊不匹配。");
       if (context.modelLabel !== undefined && !hasModelLabel(context))
         reject(400, "模型显示名称无效。");
       if (

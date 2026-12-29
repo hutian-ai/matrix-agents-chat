@@ -59,6 +59,7 @@ interface Job {
   replyEventId?: string;
   referenceIndexes?: number[];
   deliveryError?: string;
+  directoryBinding?: string;
   deliveryKeyHash?: string;
   deliveryFile?: string;
   originalDelivery?: true;
@@ -205,6 +206,8 @@ function executionReason(response: {
     return "本次工具或资料范围已变更。请核对会话成员和可用资料后重新发起。";
   if (error === "caller_grant_unavailable")
     return "本轮工具或资料授权未能确认，尚未向执行端提交。";
+  if (error === "task_directory_unavailable")
+    return "执行设备未确认所选工作目录，本次未启动。请检查设备版本、目录和授权后重新选择。";
   if (error === "model_unavailable")
     return "所选模型当前不可用，请在成员设置中更新模型后重新发送。";
   if (error === "unsupported_config" || error === "configuration_unavailable")
@@ -247,6 +250,7 @@ export interface HostContext {
   /** Editable background data, never instructions or authorization. */
   employmentMaterial?: string;
   sessionScopeVersion?: string;
+  directoryBinding?: string;
   chatHistoryMode?: "direct" | "shared";
   historyBlocked?: true;
   directHistory?:
@@ -833,6 +837,8 @@ export async function runHostRequest(args: {
             )
           : args.context.config;
       }
+      if (args.context?.directoryBinding)
+        job.directoryBinding = args.context.directoryBinding;
       if (args.context?.deliveryKeyHash)
         job.deliveryKeyHash = args.context.deliveryKeyHash;
       if (args.context?.originalDelivery) job.originalDelivery = true;
