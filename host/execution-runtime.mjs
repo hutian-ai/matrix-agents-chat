@@ -916,7 +916,11 @@ export async function runExecution(argv, shared) {
       "refresh-" + ownerKey + ".json",
     );
     const pendingRefresh = await optionalRecord(refreshPath).catch(() => null);
-    let inventory = await peer.request("inventory", {}, 120000);
+    let inventory = await peer.request(
+      "inventory",
+      { provider: input.provider },
+      120000,
+    );
     const selected = () =>
       inventory.providers?.find((p) => p.key === input.provider);
     if (pendingRefresh && inventory.daemonId === boot) {
@@ -927,7 +931,11 @@ export async function runExecution(argv, shared) {
         if (inventory.activeRunIds?.length) throw new Error("device_busy");
         if (inventory.unresolvedRunIds?.length)
           throw new Error("unresolved_execution");
-        inventory = await peer.request("inventory", { refresh: true }, 120000);
+        inventory = await peer.request(
+          "inventory",
+          { provider: input.provider, refresh: true },
+          120000,
+        );
         if (
           inventory.activeRunIds?.length &&
           pendingRefresh.checkedAt === selected()?.checkedAt

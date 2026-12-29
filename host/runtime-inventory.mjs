@@ -8,7 +8,7 @@ export function isReadOnlyMode(provider, mode) {
 export { workspaceModelFor as isWorkspaceDshModel } from "@hutian-device/protocol/workspace-model";
 
 // Only public inventory; never opens a second connection for an active owner.
-export async function runtimeInventory(client, nodeId) {
+export async function runtimeInventory(client, nodeId, provider) {
   const nodes = client
     .listNodes()
     .filter((n) => !nodeId || n.nodeId === nodeId);
@@ -19,8 +19,12 @@ export async function runtimeInventory(client, nodeId) {
         try {
           const peer = client.node(node.nodeId);
           const inventory = peer.readInventory
-            ? await peer.readInventory(!!nodeId)
-            : await peer.request("inventory", {}, 8000);
+            ? await peer.readInventory(!!nodeId, provider)
+            : await peer.request(
+                "inventory",
+                provider ? { provider } : { progressive: true },
+                8000,
+              );
           // A response from a replaced session is never a current inventory.
           if (
             !peer.connected ||

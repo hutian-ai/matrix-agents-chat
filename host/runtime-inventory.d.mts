@@ -8,4 +8,5 @@ export function isWorkspaceDshModel(
 export function runtimeInventory(
   client: { listNodes(): unknown[] },
   nodeId?: string,
+  provider?: string,
 ): Promise<{ nodes: Array<Record<string, unknown>> }>;

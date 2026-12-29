@@ -39,6 +39,7 @@ export function readExecution(
 >;
 export function readExecution(query: {
   kind: "inventory";
+  provider?: string | undefined;
   nodeId?: string | undefined;
 }): Promise<{
   clientId: string;

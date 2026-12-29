@@ -484,7 +484,13 @@ async function main() {
     if (nodeId && !/^[\da-f-]{36}$/i.test(nodeId))
       reject(400, "请选择有效设备。");
     try {
-      return await readExecution({ kind: "inventory", nodeId });
+      const provider = query.get("provider") ?? undefined;
+      if (
+        provider !== undefined &&
+        (!nodeId || !provider || provider.length > 128)
+      )
+        reject(400, "请选择有效的运行时。");
+      return await readExecution({ kind: "inventory", nodeId, provider });
     } catch (error) {
       reject(
         409,

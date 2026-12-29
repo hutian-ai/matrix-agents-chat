@@ -53,7 +53,10 @@ async function readExecutionState(query, shared) {
   if (query.kind === "identity") return options;
   if (query.kind === "inventory") {
     await client.ready;
-    return { ...options, ...(await runtimeInventory(client, query.nodeId)) };
+    return {
+      ...options,
+      ...(await runtimeInventory(client, query.nodeId, query.provider)),
+    };
   }
   if (!["status", "outputs", "history", "historySync"].includes(query.kind))
     throw new Error("invalid_request");
