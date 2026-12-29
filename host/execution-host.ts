@@ -366,8 +366,9 @@ export function buildChatPrompt({
     ? "\n\n本轮执行要求（由宿主提供，仅适用于本轮）：\n" +
       context.turnInstructions
     : "";
+  const messageHeader = "\n\n消息：\n";
   const message =
-    "\n\n消息：\n" +
+    messageHeader +
     body +
     (silentNoUpdate
       ? "\n\n静默交付约定：仅当按当前任务规则确认本次无需新结果（例如休市、未到节点或同日同节点已完整交付）时，最终回复只写 [[HUTIAN_NO_UPDATE]]，宿主会保留跳过记录而不发送空报告。数据缺失、认证或执行失败不属于无更新，必须如实交付受阻说明。"
@@ -387,6 +388,14 @@ export function buildChatPrompt({
           context.material
         : ""),
     blocks: {
+      ...(historyMode === "direct" && context?.directHistory === "focused"
+        ? {
+            messageHeaderBlock: instructionBlock(
+              messageHeader,
+              prefix.length - message.length,
+            ),
+          }
+        : {}),
       // Older requests may bundle delivery constraints with the persona.
       // Only explicitly separated instructions are eligible for reuse.
       sessionBlock: rules ? instructionBlock(session, 0) : undefined,
