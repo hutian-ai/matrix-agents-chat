@@ -73,7 +73,9 @@ export function selectChatPrompt(prompt, plan, session, selection) {
         prompt = prompt.slice(0, block.start) + clear + prompt.slice(end);
       return false;
     }
-    if (!block.length) return false;
+    // Native compaction can replace previously delivered instructions with a
+    // summary. Refresh once, even if the frozen blocks have not changed.
+    if (!block.length || plan.refreshHistory) return false;
     prompt = prompt.slice(0, block.start) + prompt.slice(end);
     return true;
   }
@@ -210,7 +212,9 @@ export function selectChatContext(plan, previous) {
   const turns = portable
     ? plan.handoff.filter(
         (turn) =>
-          !resume || events.findIndex((e) => e.id === turn.reply) > replyIndex,
+          !resume ||
+          plan.refreshHistory === true ||
+          events.findIndex((e) => e.id === turn.reply) > replyIndex,
       )
     : [];
   if (portable) {

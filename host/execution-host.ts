@@ -448,8 +448,7 @@ export function buildChatPrompt({
             ),
           }
         : {}),
-      // Older requests may bundle delivery constraints with the persona.
-      // Only explicitly separated instructions are eligible for reuse.
+      // Keep verifiable spans for all instructions, including resumed turns.
       sessionBlock: rules ? instructionBlock(session, 0) : undefined,
       memberBlock:
         (rules || turn) && instructions && context?.instructionsVersion
@@ -784,7 +783,7 @@ export async function runHostRequest(args: {
     const receipt = `${directory}/execution-receipt.json`;
     const prepared = `${directory}/reply.json`;
     const returning = await exists(jobFile);
-    let limits: ReturnType<typeof rotationPolicy>;
+    let limits: ReturnType<typeof rotationPolicy> | undefined;
     failure = "宿主操作记录损坏或 Agent 设备身份改变，已停止，未重新派发。";
     const job: Job = returning
       ? JSON.parse(await readFile(jobFile, "utf8"))
@@ -921,11 +920,7 @@ export async function runHostRequest(args: {
         !job.directoryBinding
       ) {
         try {
-          limits = rotationPolicy(
-            job.provider,
-            job.model,
-            config.HOST_CHAT_ROTATION,
-          );
+          limits = rotationPolicy(config.HOST_CHAT_ROTATION);
         } catch {
           throw new HostRequestError(
             "宿主私聊轮换配置无效，请检查 HOST_CHAT_ROTATION。",
@@ -1175,7 +1170,11 @@ export async function runHostRequest(args: {
           handoffScope && checkpoint
             ? rotationReason(limits, checkpoint.window, checkpoint.deliveredAt)
             : undefined;
-        const previousTurn = followsPromotion || rotation ? null : checkpoint;
+        const refreshHistory = checkpoint?.window?.refreshHistory === true;
+        const previousTurn =
+          followsPromotion || rotation || (handoffScope && refreshHistory)
+            ? null
+            : checkpoint;
         const readRecent = includeRecent || !!handoffScope;
         const window = !historyMode
           ? null
@@ -1287,6 +1286,7 @@ export async function runHostRequest(args: {
             JSON.stringify({
               mode: historyMode,
               rotation,
+              refreshHistory,
               handoff: handoffScope
                 ? await confirmedExcerpts(
                     window.retained.filter(

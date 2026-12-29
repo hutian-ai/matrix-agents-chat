@@ -32,3 +32,5 @@ uses Cindy's Apache-2.0 Agent-Net, private network runtime and attachment store.
 See [device notices](../os/device/THIRD_PARTY_NOTICES.md) and the distribution's
 NOTICE and LICENSE files. No execution service, network bundle, device code or
 credentials are included in the core Matrix SDK tarball.
+
+The host uses the Unicode-safe excerpt helpers from [Cindy](https://github.com/makecindy/cindy/tree/c51a82ef8945c71e29c3c555f2d3b84c08cbcebb/apps/desktop/src/main/maker-ipc), Copyright 2026 XD Inc. See [Apache 2.0](host/cindy/LICENSE) and [NOTICE](host/cindy/NOTICE). The host retains its own Matrix audience and delivery checks.

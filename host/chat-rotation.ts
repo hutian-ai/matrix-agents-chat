@@ -1,7 +1,4 @@
-import {
-  workspaceModelDriver,
-  workspaceModelFor,
-} from "@hutian-device/protocol/workspace-model";
+import { excerpt } from "./cindy/excerpt.js";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
@@ -14,12 +11,11 @@ const defaults = {
   idleMinutes: 30,
   ageDays: 30,
   minAgeMessages: 40,
-  hardTokens: 100_000,
+  // Token pressure belongs to the native runtime. Explicit operator limits still apply.
+  hardTokens: 0,
 };
 
-export function rotationPolicy(provider: unknown, model: unknown, raw: string) {
-  if (provider !== workspaceModelDriver || !workspaceModelFor(provider, model))
-    return;
+export function rotationPolicy(raw: string) {
   if (!raw) return defaults;
   const values = JSON.parse(raw);
   if (
@@ -45,17 +41,24 @@ export function rotationPolicy(provider: unknown, model: unknown, raw: string) {
   return limits;
 }
 
-// A driver with native compaction owns its own window. This check runs only
-// after the preceding delivery is confirmed, under the existing dispatch lock.
+// Session age, delivered turns and transport limits remain independent of native compaction.
+// Check only after the preceding delivery is confirmed, under the existing dispatch lock.
 export function rotationReason(
-  limits: ReturnType<typeof rotationPolicy>,
+  limits: ReturnType<typeof rotationPolicy> | undefined,
   window:
-    | { messages: number; bytes: number; tokens?: number; startedAt: number }
+    | {
+        messages: number;
+        bytes: number;
+        tokens?: number;
+        startedAt: number;
+        compactionFailed?: boolean;
+      }
     | undefined,
   deliveredAt: number | undefined,
   now = Date.now(),
 ) {
   if (!limits || !window) return;
+  if (window.compactionFailed) return "compaction_failed";
   if (limits.hardTokens && window.tokens && window.tokens >= limits.hardTokens)
     return "tokens";
   if (
@@ -84,13 +87,6 @@ type Event = {
     "m.relates_to"?: { "m.in_reply_to"?: { event_id?: string } };
   };
 };
-
-function excerpt(text: string) {
-  const chars = Array.from(text);
-  return chars.length <= 800
-    ? text
-    : chars.slice(0, 480).join("") + "…[节选]…" + chars.slice(-300).join("");
-}
 
 // Intersect readable room history with delivered jobs. A reply edge by
 // itself neither proves delivery by this host nor identifies its audience.
@@ -131,8 +127,8 @@ export async function confirmedExcerpts(
     const turn = {
       input: id,
       reply: reply.event_id,
-      question: excerpt(input.content.body),
-      answer: excerpt(reply.content.body),
+      question: excerpt(input.content.body, 800, "…[节选]…"),
+      answer: excerpt(reply.content.body, 800, "…[节选]…"),
     };
     bytes += Buffer.byteLength(JSON.stringify(turn)) + 1;
     if (bytes > 12 * 1024) break;

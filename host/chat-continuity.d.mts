@@ -17,6 +17,9 @@ export function confirmedChatPosition(
   gap: boolean;
   deliveredAt?: number;
   window?: {
+    sessionMessages?: number;
+    refreshHistory?: boolean;
+    compactionFailed?: boolean;
     messages: number;
     bytes: number;
     tokens?: number;
