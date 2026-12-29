@@ -28,7 +28,7 @@ import { parseArgs } from "node:util";
 import { isMainThread } from "node:worker_threads";
 import { randomUUID, createHash } from "node:crypto";
 import writeFileAtomic from "write-file-atomic";
-import { missingLaunchPath } from "./runtime-failure.mjs";
+import { contextOverflow, missingLaunchPath } from "./runtime-failure.mjs";
 import { isReadOnlyMode, isWorkspaceDshModel } from "./runtime-inventory.mjs";
 import {
   collectOutputs,
@@ -495,6 +495,11 @@ export async function runExecution(argv, shared) {
         : (plan.employmentBytes ?? 0);
       transfer = {
         kind: selection.kind,
+        rotation: plan.rotation,
+        startedAt: sessionRecord?.startedAt ?? Date.now(),
+        handoffTurns: plan.handoff ? selection.ids.length / 2 : undefined,
+        previousJob: sessionRecord?.job,
+        previousJobRun: sessionRecord?.runId,
         reuseSession: selected.reuseSession,
         reuseMember: selected.reuseMember,
         reuseToolGuidance: selected.reuseToolGuidance,
@@ -750,6 +755,7 @@ export async function runExecution(argv, shared) {
             ? {
                 job: basename(directory),
                 eventId: plan.eventId,
+                startedAt: transfer?.startedAt,
                 gap: transfer?.gap,
                 memberDigest: plan.memberBlock?.digest,
                 sessionDigest: plan.sessionBlock?.digest,
@@ -1061,6 +1067,46 @@ export async function runExecution(argv, shared) {
     )
       throw new Error("response_invalid");
     state.state = response.result.state;
+    // Only opt-in drivers with native compaction disabled supply this.
+    const window = response.result.hostManagedWindow;
+    if (
+      state.state === "completed" &&
+      workspaceDshModel &&
+      transfer &&
+      Number.isSafeInteger(window?.bytes) &&
+      window.bytes > 0 &&
+      Number.isSafeInteger(window.messages) &&
+      window.messages > 0
+    ) {
+      await atomic(resolve(directory, "chat-window.json"), {
+        runId: state.runId,
+        startedAt: transfer.startedAt,
+        bytes: window.bytes,
+        messages: window.messages,
+        ...(Number.isSafeInteger(window.tokens) &&
+          window.tokens > 0 && { tokens: window.tokens }),
+      }).catch(() => diagnostics.push("chat_window_unavailable"));
+    }
+    // After ready an undelivered job already prevents resume. A provider can
+    // also reject the prompt before ready, leaving the last *confirmed*
+    // pointer intact. Retire only that exact job. Never replay this request.
+    if (
+      state.state === "failed" &&
+      contextOverflow(response.result.error) &&
+      input.resumeSessionId &&
+      !prior &&
+      sessionRecord?.runId !== state.runId &&
+      transfer?.previousJobRun &&
+      /^[a-f0-9]{64}$/.test(transfer.previousJob ?? "")
+    ) {
+      await atomic(
+        resolve(dirname(directory), transfer.previousJob, "chat-window.json"),
+        {
+          runId: transfer.previousJobRun,
+          overflow: true,
+        },
+      ).catch(() => diagnostics.push("chat_window_unavailable"));
+    }
     if (
       !nativeStarted &&
       state.state === "failed" &&

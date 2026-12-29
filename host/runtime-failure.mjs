@@ -1,3 +1,15 @@
+export function contextOverflow(error) {
+  return (
+    typeof error === "string" &&
+    (/^(?:model_callback_input_too_long|context_length_exceeded|context_window_exceeded|prompt_too_long)$/.test(
+      error,
+    ) ||
+      /^(?:Error: )?(?:Your input exceeds the context window of this model\b|This model's maximum context length is \d+ tokens\b|prompt is too long: \d+ tokens > \d+)/i.test(
+        error,
+      ))
+  );
+}
+
 // Some older Windows launchers decoded the system's GBK diagnostic as UTF-8.
 // Match that receipt without showing native stderr or private paths in chat.
 const legacyMissingPath = Buffer.from(

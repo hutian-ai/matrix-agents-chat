@@ -1844,6 +1844,7 @@ async function main() {
               "material",
               "employmentMaterial",
               "sessionScopeVersion",
+              "handoffScope",
               "directoryBinding",
               "chatHistoryMode",
               "historyBlocked",
@@ -2038,6 +2039,15 @@ async function main() {
         !/^[0-9a-f]{64}$/u.test(context.sessionScopeVersion)
       )
         reject(400, "会话资源范围版本无效。");
+      if (
+        context.handoffScope !== undefined &&
+        (context.chatHistoryMode !== "direct" ||
+          !context.sessionScopeVersion ||
+          context.historyBlocked ||
+          typeof context.handoffScope !== "string" ||
+          !/^[0-9a-f]{64}$/u.test(context.handoffScope))
+      )
+        reject(400, "私聊交接范围无效。");
       if (context.nodeId && !/^[\da-f-]{36}$/u.test(context.nodeId))
         reject(400, "请选择有效设备。");
       if (

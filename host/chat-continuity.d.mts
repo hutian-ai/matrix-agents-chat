@@ -15,4 +15,11 @@ export function confirmedChatPosition(
   eventId: string;
   replyEventId: string;
   gap: boolean;
+  deliveredAt?: number;
+  window?: {
+    messages: number;
+    bytes: number;
+    tokens?: number;
+    startedAt: number;
+  };
 } | null>;
