@@ -1,5 +1,11 @@
 import { driverFeature } from "@hutian-device/protocol/workspace-model";
-import { readTurnUsage, supportsTurnCheckpoint } from "@hutian-device/protocol";
+import {
+  hasStartedTurn,
+  matchesCheckpointTurn,
+  readCheckpointEvent,
+  readTurnUsage,
+  supportsTurnCheckpoint,
+} from "@hutian-device/protocol";
 import { lstat, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { HostRequestIdentity } from "../src/host-client.js";
@@ -12,26 +18,6 @@ const object = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 const nonempty = (value: unknown): value is string =>
   typeof value === "string" && !!value.trim();
-
-// A receipt or a ready session can predate the first prompt. Only use
-// evidence from a matching native turn, including one stopped after it began.
-function startedTurn(provider: string, result: Record<string, unknown>) {
-  if (result.state === "completed") return true;
-  if (provider === "codex")
-    return nonempty(result.threadId) && nonempty(result.turnId);
-  return (
-    nonempty(result.sessionId) &&
-    ((result.state === "cancelled" && result.stopReason === "cancelled") ||
-      (Array.isArray(result.messages) &&
-        result.messages.some(
-          (m) =>
-            object(m) &&
-            nonempty(m.id) &&
-            !m.id.startsWith("turninfo_") &&
-            nonempty(m.text),
-        )))
-  );
-}
 
 export function validUsageRequests(value: unknown): value is UsageRequest[] {
   return (
@@ -141,7 +127,9 @@ async function withInterruptedUsage(
       !/^[a-f0-9-]{36}$/u.test(parent) ||
       seen.has(parent) ||
       (child === attempt.runId && parent !== attempt.link?.previous) ||
-      point.provider !== "codex" ||
+      typeof job.provider !== "string" ||
+      !supportsTurnCheckpoint(job.provider) ||
+      point.provider !== job.provider ||
       !point.nodeId ||
       point.nodeId !== job.nodeId ||
       (job.networkId && point.clientId !== job.networkId) ||
@@ -173,13 +161,12 @@ async function withInterruptedUsage(
       ].every((k) => prior[k] === point[k]) ||
       snapshot?.state !== "cancelled" ||
       snapshot.runId !== parent ||
-      snapshot.provider !== "codex" ||
+      snapshot.provider !== job.provider ||
       (snapshot.nodeId !== undefined && snapshot.nodeId !== job.nodeId) ||
       !object(result) ||
       result.runId !== parent ||
       result.state !== "cancelled" ||
-      result.threadId !== point.nativeId ||
-      !result.turnId
+      !matchesCheckpointTurn(job.provider, result, point.nativeId)
     )
       throw new Error("receipt_identity_conflict");
     const part = reported(result.usage, true) ?? reported(snapshot.usage, true);
@@ -267,7 +254,7 @@ async function usageFor(row: UsageRequest, agent: AgentProfile) {
         result.state !== snapshot.state)
     )
       continue;
-    if (object(result)) executed ||= startedTurn(job.provider, result);
+    if (object(result)) executed ||= hasStartedTurn(job.provider, result);
     const candidate =
       reported(
         object(result) ? result.usage : undefined,
@@ -280,7 +267,8 @@ async function usageFor(row: UsageRequest, agent: AgentProfile) {
     }
     usage ??= candidate;
   }
-  if (!usage && job.provider === "codex") {
+  const provider = job.provider;
+  if (!usage && supportsTurnCheckpoint(provider)) {
     const activity = await stored(directory, "activity.json");
     if (
       activity?.version === 1 &&
@@ -292,11 +280,7 @@ async function usageFor(row: UsageRequest, agent: AgentProfile) {
         (entry) =>
           object(entry) &&
           entry.type === "event" &&
-          object(entry.payload) &&
-          entry.payload.type === "codex_event" &&
-          entry.payload.kind === "turn_started" &&
-          nonempty(entry.payload.threadId) &&
-          nonempty(entry.payload.turnId),
+          readCheckpointEvent(provider, entry.payload)?.started,
       );
     const checkpoint = activity?.usageCheckpoint;
     if (

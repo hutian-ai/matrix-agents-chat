@@ -1,6 +1,9 @@
 import { driverFeature } from "@hutian-device/protocol/workspace-model";
 import { reservedWorkspaceModel } from "@hutian-device/protocol/workspace-model";
-import { readTurnUsage, supportsTurnCheckpoint } from "@hutian-device/protocol";
+import {
+  readCheckpointEvent,
+  supportsTurnCheckpoint,
+} from "@hutian-device/protocol";
 import { appendActivityEvent, sealActivityPage } from "./activity-events.mjs";
 import { prepareInputs } from "./input-files.mjs";
 import {
@@ -730,13 +733,8 @@ export async function runExecution(argv, shared) {
       }
       // Keep the last verified turn subtotal in the same atomic activity
       // snapshot. It survives paging, cancellation and lost terminal replies.
-      if (
-        call.kind === "event" &&
-        input.provider === "codex" &&
-        call.payload?.type === "codex_event" &&
-        call.payload.kind === "usage"
-      ) {
-        const usage = readTurnUsage(call.payload.usage);
+      if (call.kind === "event") {
+        const usage = readCheckpointEvent(input.provider, call.payload)?.usage;
         if (usage) state.usageCheckpoint = { ...identity, usage };
       }
       await event(call.kind, call.payload);
