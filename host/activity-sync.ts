@@ -1,3 +1,4 @@
+import { sameSummaryUpdate } from "@hutian-device/protocol";
 import { readFile, readdir } from "node:fs/promises";
 import { basename, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -129,21 +130,7 @@ function matches(local: PublicEvent, remote: PublicEvent) {
       b.text.startsWith(a.text)
     );
   }
-  if (
-    a.type === "codex_event" &&
-    a.stage === "updated" &&
-    b.stage === "updated"
-  ) {
-    const x = a.item as { type?: string; id?: string } | undefined;
-    const y = b.item as typeof x;
-    return (
-      x?.type === "reasoning" &&
-      y?.type === "reasoning" &&
-      !!x.id &&
-      x.id === y.id
-    );
-  }
-  return false;
+  return sameSummaryUpdate(a, b);
 }
 
 async function publish(
