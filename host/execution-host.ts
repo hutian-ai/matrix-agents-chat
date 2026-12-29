@@ -179,8 +179,55 @@ function executionReason(response: {
   // A device can return the native writer conflict as a terminal
   // failure. Explain the receipt without exposing its text or changing admission.
   if (response.state === "failed") {
+    // Map only structured device statuses. Native text may contain secrets.
+    if (error === "model_upstream_429")
+      return "模型供应商限流或额度不足（HTTP 429）。请稍后再试或检查可用额度。";
+    if (error === "model_upstream_401" || error === "model_upstream_403")
+      return "模型供应商拒绝认证或授权，请检查账号和型号权限。";
+    if (
+      typeof error === "string" &&
+      /^model_upstream_[45][0-9]{2}$/.test(error)
+    )
+      return `模型供应商请求失败（HTTP ${error.slice(-3)}）。`;
+    if (error === "model_callback_denied")
+      return "主模型授权已变化，请重新选择。";
+    if (error === "model_callback_busy")
+      return "主模型账号正在使用中，请稍后再试。";
+    if (error === "model_callback_unavailable")
+      return "无法确认主模型可用性或免费条件。请查看供应商状态。";
+    if (error === "model_callback_output_limit")
+      return "推理和正文已用完模型的输出额度，未收到完整答案。可缩小任务范围后重新发送。";
+    if (error === "model_callback_incomplete")
+      return "主模型未返回完整正文或工具调用，未自动重发。";
     if (contextOverflow(error))
       return "模型上下文已满，未自动重发。请核对已执行的操作，再缩短输入或拆分任务。";
+    if (error === "model_callback_invalid_input")
+      return "主模型请求格式无效，请检查执行设备与工作台版本。";
+    if (error === "model_callback_response_too_large")
+      return "模型回执超过设备连接的传输上限，未自动重发。";
+    if (error === "model_callback_model_timeout")
+      return "工作台等待上游模型完整回执超时，未自动重发。";
+    if (error === "model_callback_timeout")
+      return "执行宿主等待工作台的模型回执超时，未自动重发。";
+    if (error === "model_callback_interrupted")
+      return "设备与工作台之间的模型回调中断，未自动重发。";
+    if (
+      typeof error === "string" &&
+      /^model_callback_http_[45]\d\d$/.test(error)
+    )
+      return `工作台模型回调失败（HTTP ${error.slice(-3)}），未自动重发。`;
+    if (error === "model_upstream" || error === "model_callback_invalid_result")
+      return "主模型请求或回执校验失败，未切换型号。";
+    if (error === "mcp_startup_connect")
+      return "执行设备未收到工具桥接进程的连接，尚未向模型发送任务。";
+    if (error === "mcp_startup_auth")
+      return "设备工具连接未完成本机认证，尚未向模型发送任务。";
+    if (error === "mcp_startup_initialize" || error === "mcp_startup_list")
+      return "设备工具连接已认证，MCP 初始化或工具目录读取未完成。";
+    if (error === "mcp_startup_native")
+      return "运行环境报告 MCP 未就绪，请核对执行设备上的连接状态。";
+    if (error === "permission_mode_unconfirmed")
+      return "执行设备未能确认只读权限，本次未向模型发送任务。";
     if (missingLaunchPath(error))
       return "执行设备找不到启动所需的文件或路径。请在「远程连接」中刷新设备，检查安装位置和工作目录后重新发送。";
     if (typeof error === "string" && /process stopped responding/i.test(error))
@@ -340,6 +387,7 @@ export function buildChatPrompt({
   silentNoUpdate?: boolean | undefined;
 }) {
   const rules = context?.sessionInstructions;
+  const readOnly = isReadOnlyMode(context?.provider, context?.config?.mode);
   const session = rules
     ? [
         "会话规则（由宿主提供，取代此前的会话规则）：",
@@ -350,13 +398,17 @@ export function buildChatPrompt({
               historyMode === "direct"
                 ? "当前交流位置：二人私聊。"
                 : "当前交流位置：共享讨论。",
-              "直接在聊天正文给出结果、结论或未完成原因。仅在用户要求或任务需要文件时，保存到本轮交付目录并链接具体文件。普通报告不额外打包，普通代码修改仍在原工作目录。",
+              readOnly
+                ? "仅在聊天正文中回答。"
+                : "直接在聊天正文给出结果、结论或未完成原因。仅在用户要求或任务需要文件时，保存到本轮交付目录并链接具体文件。普通报告不额外打包，普通代码修改仍在原工作目录。",
             ]
           : []),
       ].join("\n")
     : hostInstructions;
   const instructions = context?.instructions
-    ? `\n\n本次助手设定（由宿主提供，取代之前的助手设定，不扩展工具或执行权限）：\n${context.instructions}\n设定版本：${context.instructionsVersion ?? "未标记"}`
+    ? readOnly
+      ? `\n\n本次助手设定（取代旧设定，不授予权限）：\n${context.instructions}`
+      : `\n\n本次助手设定（由宿主提供，取代之前的助手设定，不扩展工具或执行权限）：\n${context.instructions}\n设定版本：${context.instructionsVersion ?? "未标记"}`
     : "";
   const tools = context?.toolGuidance
     ? "\n\n工具用法（取代此前说明，授权以实际调用为准）：\n" +

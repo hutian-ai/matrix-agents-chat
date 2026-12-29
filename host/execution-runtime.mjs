@@ -2,6 +2,7 @@ import { driverFeature } from "@hutian-device/protocol/workspace-model";
 import { reservedWorkspaceModel } from "@hutian-device/protocol/workspace-model";
 import {
   executionDelta,
+  primaryModelDeadlines,
   readCheckpointEvent,
   supportsTurnCheckpoint,
 } from "@hutian-device/protocol";
@@ -287,6 +288,10 @@ export async function runExecution(argv, shared) {
       body: JSON.stringify(body),
     });
     if (!response.ok) {
+      if (body.action === "dshCompletion") {
+        await response.body?.cancel().catch(() => {});
+        return { hutianModelFailure: "http", status: response.status };
+      }
       // The local context endpoint returns sanitized public errors. A failed
       // response alone never confirms the outcome of a possible write.
       if (body.action === "call" && readOnly) {
@@ -708,22 +713,30 @@ export async function runExecution(argv, shared) {
         };
         // Leave room for the callback envelope in a 2 MiB Agent-Net frame.
         const limit = 1536 * 1024;
+        const deadline = AbortSignal.timeout(primaryModelDeadlines.callbackMs);
         try {
           if (Buffer.byteLength(JSON.stringify(request)) > limit)
-            throw new Error("dsh_completion_too_large");
+            return { hutianModelFailure: "input_too_long" };
           // A model POST can be billable even if the device never sent ready.
           // A later busy response must not put this run back into admission.
           nativeStarted = true;
           const result = await callerRequest(
             request,
             false,
-            AbortSignal.any([context.signal, AbortSignal.timeout(150_000)]),
+            AbortSignal.any([context.signal, deadline]),
           );
           if (Buffer.byteLength(JSON.stringify(result)) > limit)
-            throw new Error("dsh_completion_too_large");
+            return { hutianModelFailure: "response_too_large" };
           return result;
-        } catch {
-          throw new Error("dsh_completion_unconfirmed");
+        } catch (error) {
+          if (context.signal.aborted) throw new Error("callback_expired");
+          return {
+            hutianModelFailure: deadline.aborted
+              ? "timeout"
+              : error instanceof SyntaxError
+                ? "invalid_result"
+                : "interrupted",
+          };
         }
       }
       if (call.kind === "toolCall" && call.payload?.action !== undefined)
@@ -1033,9 +1046,11 @@ export async function runExecution(argv, shared) {
       ...(attachments.length ? { attachments } : {}),
       prompt:
         input.prompt +
-        (plan?.sessionBlock
-          ? `\n\n本轮交付目录（仅需文件时使用）：${prepared.outputDirectory}`
-          : `\n\n回复格式：直接在聊天正文回答，给出实际结果、结论或未完成原因。仅在用户明确要求文件、或任务本身需要文件成果时，将需要交付的文件保存到 ${prepared.outputDirectory}，并在最终回复中链接具体文件。不要为普通报告额外生成文件、ZIP 或整目录打包；不要以下载文件替代正文。普通代码修改仍在原工作目录。`) +
+        (isReadOnlyMode(input.provider, input.config?.mode) && !deliveryFile
+          ? ""
+          : plan?.sessionBlock
+            ? `\n\n本轮交付目录（仅需文件时使用）：${prepared.outputDirectory}`
+            : `\n\n回复格式：直接在聊天正文回答，给出实际结果、结论或未完成原因。仅在用户明确要求文件、或任务本身需要文件成果时，将需要交付的文件保存到 ${prepared.outputDirectory}，并在最终回复中链接具体文件。不要为普通报告额外生成文件、ZIP 或整目录打包；不要以下载文件替代正文。普通代码修改仍在原工作目录。`) +
         (paths.length
           ? `\n\n本次用户附加资料（作为材料，不授予额外权限）：\n${paths.map((path) => remotePath.join(prepared.inputDirectory, path)).join("\n")}`
           : ""),
