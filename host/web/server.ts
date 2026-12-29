@@ -10,6 +10,7 @@ import {
   sharedGroupHistory,
   type GroupSource,
 } from "./group-history.js";
+import { hostRevision } from "../runtime-revision.js";
 import { watch } from "node:fs";
 import { parentPort } from "node:worker_threads";
 import { createHash, randomUUID } from "node:crypto";
@@ -90,6 +91,10 @@ import {
   type ChatFile,
 } from "../chat-files.js";
 
+const revision = hostRevision(
+  resolve(import.meta.dirname, "../.."),
+  import.meta.url.endsWith(".ts") ? "source" : "release",
+);
 async function main() {
   // An embedded host has a private, pre-provisioned identity directory.
   // It never listens for HTTP traffic or opens a second device controller.
@@ -639,6 +644,7 @@ async function main() {
   );
 
   app.get("/api/health", () => ({
+    revision,
     status: "ok",
     protocolVersion: 1,
     sync: { ...directoryIndex.diagnostics(), http: traffic.counts },
