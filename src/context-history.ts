@@ -85,6 +85,8 @@ export async function readContextPage(
     query?: string;
     /** Optional words from the query. Omit to keep literal-only search. */
     queryTerms?: string[];
+    /** Candidate IDs only. Membership, time, thread and original-message checks still apply. */
+    semanticIds?: string[];
     messageId?: string;
     offset?: number;
     since?: number;
@@ -235,6 +237,19 @@ export async function readContextPage(
           ),
         ]
       : [];
+  const semantic = new Set(
+    query &&
+      !options.messageId &&
+      !namedSource &&
+      Array.isArray(options.semanticIds)
+      ? options.semanticIds
+          .slice(0, 16)
+          .filter(
+            (id) =>
+              typeof id === "string" && id.startsWith("$") && id.length <= 500,
+          )
+      : [],
+  );
   const spelling = query && topicSpelling(query, terms);
   const matchAt = (e: HistoryEvent) => {
     if (
@@ -248,7 +263,8 @@ export async function readContextPage(
     const body = e.content.body.toLocaleLowerCase();
     const at = body.indexOf(query);
     if (at >= 0) return { rank: 3, at };
-    if (terms.length < 2) return null;
+    const related = semantic.has(e.event_id) ? { rank: 1.5, at: 0 } : null;
+    if (terms.length < 2) return related;
     // An adjacent name on the latest page beats an older spelling. Still
     // flag it as a candidate rather than claiming a literal quotation.
     if (spelling) {
@@ -256,7 +272,8 @@ export async function readContextPage(
       if (variant >= 0) return { rank: 3, at: variant, variant: true };
     }
     const offsets = terms.map((t) => body.indexOf(t)).filter((i) => i >= 0);
-    if (!offsets.length) return null;
+    if (!offsets.length) return related;
+    if (related && offsets.length < terms.length) return related;
     return {
       rank: offsets.length === terms.length ? 2 : 1,
       at: Math.min(...offsets),
@@ -335,6 +352,7 @@ export async function readContextPage(
   const filter = {
     query: options.query,
     ...(terms.length >= 2 ? { queryTerms: terms } : {}),
+    ...(semantic.size ? { semanticIds: [...semantic] } : {}),
     messageId: options.messageId,
     since: options.since,
     until: options.until,
@@ -358,7 +376,9 @@ export async function readContextPage(
               ? "phrase"
               : rank >= 2
                 ? "all"
-                : "any",
+                : rank === 1.5
+                  ? "semantic"
+                  : "any",
           matchIds: inRoom
             .filter((_, i) => hits[i])
             .map((e) => e.event_id)
