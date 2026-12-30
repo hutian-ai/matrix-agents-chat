@@ -263,6 +263,12 @@ function executionReason(response: {
     return "本轮工具或资料授权未能确认，尚未向执行端提交。";
   if (error === "task_directory_unavailable")
     return "执行设备未确认所选工作目录，本次未启动。请检查设备版本、目录和授权后重新选择。";
+  if (error === "workspace_model_text_only")
+    return "当前 Codex 工作台模型只支持文字和客户端工具。请移除图片或改选支持图片的模型。";
+  if (error === "codex_catalog_unavailable")
+    return "执行设备无法读取 Codex 模型目录。请检查 CLI 安装并刷新设备。";
+  if (error === "codex_multi_agent_v2_unavailable")
+    return "设备上的 Codex 暂不支持多代理 v2。请更新 CLI，或改用原生型号。";
   if (error === "model_unavailable")
     return "所选模型当前不可用，请在成员设置中更新模型后重新发送。";
   if (error === "unsupported_config" || error === "configuration_unavailable")

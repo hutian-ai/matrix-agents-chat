@@ -584,7 +584,10 @@ export async function runExecution(argv, shared) {
           // Work state has its own digest. Never deduplicate unrelated sources
           // or change the application's reference receipt on a busy retry.
           const work = catalog.workStateMaterial ?? "";
-          if (typeof work !== "string" || work.length + material.length > 48_000)
+          if (
+            typeof work !== "string" ||
+            work.length + material.length > 48_000
+          )
             throw new Error("caller_grant_changed");
           const workDigest = work
             ? createHash("sha256").update(work).digest("hex")
@@ -637,6 +640,16 @@ export async function runExecution(argv, shared) {
             JSON.stringify(catalog.definitions)
         )
           throw new Error("caller_grant_changed");
+        // Take routing only from the authenticated application, never from tool arguments.
+        if (input.provider === "codex" && !prior) {
+          if (
+            waiting &&
+            JSON.stringify(input.codexRouting) !==
+              JSON.stringify(catalog.codexRouting)
+          )
+            throw new Error("caller_grant_changed");
+          if (catalog.codexRouting) input.codexRouting = catalog.codexRouting;
+        }
         input.tools = {
           name: "hutian_context",
           definitions: catalog.definitions,
@@ -671,6 +684,7 @@ export async function runExecution(argv, shared) {
       ...(input.model ? { model: input.model } : {}),
       ...(input.config ? { config: input.config } : {}),
       ...(input.tools ? { tools: input.tools } : {}),
+      ...(input.codexRouting && { codexRouting: input.codexRouting }),
     };
     if (waiting) {
       const saved = JSON.parse(await readFile(values.receipt, "utf8"));
@@ -723,17 +737,26 @@ export async function runExecution(argv, shared) {
       // Completions contain the full conversation. Never append them to the
       // activity log, propagate raw parser errors or retry an uncertain POST.
       if (call.kind === "dshCompletion") {
+        const target = call.payload?.model;
+        const subagent =
+          input.provider === "codex" &&
+          (target === workspaceDshModel
+            ? input.codexRouting?.primary?.id === target &&
+              call.payload?.subagent === true
+            : input.codexRouting?.subagents.some((m) => m.id === target));
         if (
-          !workspaceDshModel ||
+          !target ||
+          !callerBridge ||
           admissionCall !== "execute" ||
           prior ||
-          call.payload?.model !== workspaceDshModel ||
-          call.payload.body?.model !== workspaceDshModel
+          (!subagent && target !== workspaceDshModel) ||
+          call.payload.body?.model !== target
         )
           throw new Error("model_unavailable");
         const request = {
           action: "dshCompletion",
-          model: workspaceDshModel,
+          model: target,
+          ...(subagent && { subagent: true }),
           body: call.payload.body,
         };
         // Leave room for the callback envelope in a 2 MiB Agent-Net frame.
@@ -1023,6 +1046,18 @@ export async function runExecution(argv, shared) {
         throw new Error("model_unavailable");
       workspaceDshModel = input.model;
     }
+    if (
+      input.codexRouting &&
+      (input.provider !== "codex" ||
+        !callerBridge ||
+        provider.capabilities?.workspaceModels !== true ||
+        input.codexRouting.primary?.id !== workspaceDshModel ||
+        !Array.isArray(input.codexRouting.subagents) ||
+        input.codexRouting.subagents.some(
+          (m) => !isWorkspaceDshModel(input.provider, m.id),
+        ))
+    )
+      throw new Error("model_unavailable");
     if (typeof provider.capabilities?.steering === "boolean") {
       state.steeringSupported = provider.capabilities.steering;
       await persist();
@@ -1256,6 +1291,7 @@ export async function runExecution(argv, shared) {
         "provider_unavailable",
         "provider_installation_unavailable",
         "model_unavailable",
+        "workspace_model_text_only",
         "unsupported_config",
         "configuration_unavailable",
         "codex_session_account_changed",
