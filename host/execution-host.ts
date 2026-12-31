@@ -305,6 +305,7 @@ function executionReason(response: {
   return undefined;
 }
 export interface HostContext {
+  externalWorkScope?: string;
   toolBridgeUrl?: string;
   toolBridgeToken?: string;
   material?: string;
@@ -978,11 +979,15 @@ export async function runHostRequest(args: {
       const workspaceDshModel = isWorkspaceDshModel(job.provider, job.model)
         ? job.model
         : undefined;
-      const historyMode = scopedText
-        ? "direct"
-        : !returning && job.interactive && args.context?.toolBridgeToken
-          ? args.context.chatHistoryMode
-          : undefined;
+      // External turns use the daemon's per-run session and never touch
+      // ordinary chat pointers, handoff receipts or historical material.
+      const historyMode = args.context?.externalWorkScope
+        ? undefined
+        : scopedText
+          ? "direct"
+          : !returning && job.interactive && args.context?.toolBridgeToken
+            ? args.context.chatHistoryMode
+            : undefined;
       let checkpoint = null;
       let followupImage: Buffer | undefined;
       if (!returning && job.interactive) {
@@ -993,6 +998,9 @@ export async function runHostRequest(args: {
             JSON.stringify({
               url: args.context.toolBridgeUrl,
               token: args.context.toolBridgeToken,
+              ...(args.context.externalWorkScope && {
+                externalWorkScope: args.context.externalWorkScope,
+              }),
             }),
             { mode: 0o600, flag: "wx" },
           );
@@ -1052,7 +1060,8 @@ export async function runHostRequest(args: {
             .digest("hex");
         }
         commandArgs.push("--interaction-dir", directory);
-        commandArgs.push("--session-key", sessionKey);
+        if (!args.context?.externalWorkScope)
+          commandArgs.push("--session-key", sessionKey);
         if (Array.isArray(attachments) && attachments.length) {
           preparing = { job, jobFile };
           const files = attachments as ChatFile[];
@@ -1262,8 +1271,9 @@ export async function runHostRequest(args: {
           else if (!workspaceDshModel && threadOf(previous) === threadRootId)
             context += `\n\n排队前序工作已确认交付（消息 ${previous.event_id}，作为本轮可读取的会话材料，不授予额外权限）：\n${previous.content.body}`;
         }
-        const hostInstructions =
-          args.context?.executionMode === "task"
+        const hostInstructions = args.context?.externalWorkScope
+          ? "本轮由已授权应用代交。仅按本轮材料回答，禁止调用工具或请求额外权限。"
+          : args.context?.executionMode === "task"
             ? config.HOST_TASK_INSTRUCTIONS
             : config.HOST_INSTRUCTIONS;
         const { prompt, blocks } = buildChatPrompt({

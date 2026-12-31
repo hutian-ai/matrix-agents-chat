@@ -12,6 +12,7 @@ import {
 } from "./group-history.js";
 import { hostRevision } from "../runtime-revision.js";
 import { watch } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { parentPort } from "node:worker_threads";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -42,6 +43,7 @@ import {
   assertPlaintextRoom,
   ensureRoom,
   parentRoomField,
+  externalWorkScopeField,
   inviteMember,
   joinRoom,
   setRoomArchived,
@@ -121,6 +123,7 @@ async function main() {
   const host = new URL(origin).host;
   const directory = resolve(root, ".local/web-dist");
   const apiOnly = process.env.HUTIAN_CHAT_API_ONLY === "1";
+  const isolatedWork = apiOnly || process.env.HUTIAN_CHAT_ISOLATED_WORK === "1";
   if (!apiOnly) await access(resolve(directory, "index.html"));
   const human = await loadLocalClient();
   let agents = await loadAgentProfiles();
@@ -186,8 +189,23 @@ async function main() {
     return value;
   }
 
+  // This selects a private work room, never authorizes its caller. Only
+  // the application service supplies a selector on a managed host.
+  const externalWorkScope = new AsyncLocalStorage<string>();
+  function checkScope(value: unknown) {
+    if (value !== externalWorkScope.getStore()) reject(404, "房间不可访问。");
+  }
+  async function requireScope(id: string) {
+    const known = directoryIndex.observedRoom(id);
+    if (known) return checkScope(known.externalWorkScope);
+    const creation = await human
+      .getStateEvent(id, EventType.RoomCreate, "")
+      .catch(roomAccessError);
+    checkScope(creation[externalWorkScopeField]);
+  }
   async function requireJoinedRoom(input: unknown) {
     const value = validRoomId(input);
+    await requireScope(value);
     const membership = await human
       .getStateEvent(value, EventType.RoomMember, human.getSafeUserId())
       .catch(roomAccessError);
@@ -223,6 +241,7 @@ async function main() {
       await requireRoom(id);
       reject(404, "房间不可访问。");
     }
+    checkScope(room.externalWorkScope);
     return room;
   }
 
@@ -284,6 +303,7 @@ async function main() {
     )
       return;
     const current = directoryIndex.observedTimeline(proof.room);
+    if (current) checkScope(current.externalWorkScope);
     if (
       current &&
       directoryIndex.cachedMessage(current, eventId)?.sender ===
@@ -457,6 +477,27 @@ async function main() {
       ),
   })
     .use((event, next) => traffic.trace(new URL(event.req.url).pathname, next))
+    .use((event, next) => {
+      const url = new URL(event.req.url);
+      const selection = url.searchParams.get("externalWorkScope");
+      if (selection === null) return next();
+      if (
+        !isolatedWork ||
+        !/^[a-f0-9]{64}$/.test(selection) ||
+        ![
+          "/api/room",
+          "/api/message",
+          "/api/messages",
+          "/api/agent",
+          "/api/agent/status",
+          "/api/agent/control",
+          "/api/agent/queue",
+          "/api/agent/resume",
+        ].includes(url.pathname)
+      )
+        reject(403, "独立工作会话范围无效。");
+      return externalWorkScope.run(selection, next);
+    })
     .use((event) => {
       if (event.req.headers.get("host") !== host)
         reject(403, "请从本机页面访问。");
@@ -600,7 +641,12 @@ async function main() {
     for (const id of previewIds) {
       const item = directory.get(id);
       if (!item) return change;
-      if (!item.parentRoomId && !item.archived && item.kind !== "channel")
+      if (
+        !item.externalWorkScope &&
+        !item.parentRoomId &&
+        !item.archived &&
+        item.kind !== "channel"
+      )
         affected.push(item);
     }
     const previews = await readRoomPreviews(affected, event.req.signal);
@@ -652,6 +698,7 @@ async function main() {
 
   app.get("/api/health", () => ({
     revision,
+    ...(isolatedWork && { isolatedText: 1 }),
     status: "ok",
     protocolVersion: 1,
     sync: { ...directoryIndex.diagnostics(), http: traffic.counts },
@@ -666,6 +713,7 @@ async function main() {
       rooms: [...rooms.values()]
         .filter(
           (room) =>
+            !room.externalWorkScope &&
             (includeArchived || !room.archived) &&
             (!topLevelOnly || !room.parentRoomId),
         )
@@ -836,7 +884,9 @@ async function main() {
     const body = await readBody<{ roomIds?: unknown }>(event);
     const requested = new Set(roomIds(body?.roomIds));
     const joined = await directoryIndex.read("previews");
-    const rooms = [...joined.values()].filter((room) => requested.has(room.id));
+    const rooms = [...joined.values()].filter(
+      (room) => !room.externalWorkScope && requested.has(room.id),
+    );
     return readRoomPreviews(rooms, event.req.signal);
   });
   async function readRoomPreviews(rooms: DirectoryRoom[], signal: AbortSignal) {
@@ -970,6 +1020,7 @@ async function main() {
     });
   app.post("/api/rooms", async (event) => {
     const body = await readBody<{
+      externalWorkScope?: unknown;
       name?: unknown;
       transactionId?: unknown;
       agentIds?: unknown;
@@ -1010,6 +1061,16 @@ async function main() {
       reject(400, "请选择私聊、群聊或频道。");
     if (body.kind === "direct" && invited.length !== 1)
       reject(400, "私聊只能选择一位助手。");
+    const isolated = body.externalWorkScope;
+    if (
+      isolated !== undefined &&
+      (!isolatedWork ||
+        typeof isolated !== "string" ||
+        !/^[a-f0-9]{64}$/.test(isolated) ||
+        body.kind !== "direct" ||
+        body.parentRoomId !== undefined)
+    )
+      reject(400, "独立工作会话范围无效。");
     const parentRoomId =
       body.parentRoomId === undefined
         ? undefined
@@ -1029,9 +1090,12 @@ async function main() {
     }
     // 固定别名使创建超时后的重试回到原房间；邀请、接受邀请也可继续完成。
     const result = await ensureRoom(human, {
-      aliasLocalpart: parentRoomId
-        ? `web-linked-${body.transactionId}`
-        : `web-${body.transactionId}`,
+      ...(isolated ? { externalWorkScope: isolated } : {}),
+      aliasLocalpart: isolated
+        ? `web-work-${body.transactionId}`
+        : parentRoomId
+          ? `web-linked-${body.transactionId}`
+          : `web-${body.transactionId}`,
       ...(parentRoomId ? { parentRoomId } : {}),
       name: body.name.trim(),
       // Only the resolved local account may be invited with a new direct
@@ -1056,6 +1120,7 @@ async function main() {
     return {
       room: {
         id: result.roomId,
+        ...(isolated ? { externalWorkScope: isolated } : {}),
         name: await roomName(result.roomId),
         ...(parentRoomId ? { parentRoomId } : {}),
       },
@@ -1731,6 +1796,7 @@ async function main() {
     );
     const sendingRoom = directoryIndex.observedRoom(roomId);
     if (mentioned.length) {
+      await requireScope(roomId);
       const membership = await human
         .getJoinedRoomMembers(roomId)
         .catch(roomAccessError);
@@ -1846,6 +1912,7 @@ async function main() {
           (key) =>
             ![
               "toolBridgeUrl",
+              "externalWorkScope",
               "toolBridgeToken",
               "material",
               "employmentMaterial",
@@ -1975,6 +2042,7 @@ async function main() {
             "voiceCall",
             "config",
             "originalDelivery",
+            "historyBlocked",
           ].includes(key),
       ))
         if (
@@ -2062,6 +2130,34 @@ async function main() {
       )
         reject(400, "请选择有效执行连接。");
     }
+    if (
+      context?.externalWorkScope !== room.externalWorkScope ||
+      !!context?.toolBridgeUrl?.endsWith("/api/work-context-tools") !==
+        !!room.externalWorkScope ||
+      (room.externalWorkScope &&
+        (!context?.interactive ||
+          !context.provider ||
+          !context.nodeId ||
+          !context.model ||
+          !context.toolBridgeToken ||
+          !context.toolBridgeUrl ||
+          !context.historyBlocked ||
+          !context.sessionScopeVersion ||
+          context.directoryBinding ||
+          context.employmentMaterial ||
+          context.material ||
+          context.toolGuidance ||
+          context.turnInstructions ||
+          context.deliveryKeyHash ||
+          context.executionMode !== "text" ||
+          context.config?.mode !== "read-only" ||
+          context.chatHistoryMode !== "direct" ||
+          room.kind !== "direct" ||
+          threadOf(source) ||
+          source.content?.["m.relates_to"] ||
+          source.content?.["org.hutian.agents-chat.attachments"]))
+    )
+      reject(403, "独立工作会话只接受受限文本请求。");
     return launch(
       agent,
       roomId,
@@ -2181,6 +2277,7 @@ async function main() {
         id,
         kind === "status" && continuous ? "coordinator" : kind,
       ));
+    checkScope(room.externalWorkScope);
     if (live && previous) return { ...previous, room: live };
     if (
       previous?.room === room &&
@@ -2338,6 +2435,8 @@ async function main() {
     const body = await readBody<Record<string, unknown>>(event);
     if (!body) reject(400, "缺少执行操作。");
     const { roomId, eventId, agent } = await messageId(body);
+    if (externalWorkScope.getStore() && body.kind !== "stop")
+      reject(403, "独立工作会话仅允许停止运行。");
     if (
       typeof body.operationId !== "string" ||
       !/^[\da-f-]{36}$/i.test(body.operationId) ||
@@ -2413,6 +2512,8 @@ async function main() {
         body.action !== "insert")
     )
       reject(400, "排队操作无效。");
+    if (externalWorkScope.getStore() && body.action !== "cancel")
+      reject(403, "独立工作会话仅允许取消排队。");
     if (body.action === "moveToFront") {
       const { roomId, eventId, agent, source } = await messageId(body);
       if (
@@ -2711,6 +2812,7 @@ async function main() {
       error: outcome?.error ?? null,
       pendingPermissions,
       queueState: finished ? null : checking ? "queued" : (item?.state ?? null),
+      ...(room.externalWorkScope && item && !finished && { queueId: item.id }),
       waitReason: queued ? item?.waitReason : undefined,
       queued,
     };

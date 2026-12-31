@@ -8,6 +8,10 @@ import {
 
 // A linked room has its own membership and timeline. Its origin grants no access.
 export const parentRoomField = "org.hutian.agents-chat.parent_room_id";
+// Immutable creation metadata separates delegated work from user chats,
+// including across restart and before the creator receives the room ID.
+export const externalWorkScopeField =
+  "org.hutian.agents-chat.external_work_scope";
 export const archivedRoomTag = "org.hutian.agents-chat.archived";
 
 /** Per-user directory preference; membership and message history stay intact. */
@@ -78,6 +82,7 @@ export async function ensureRoom(
     topic?: string;
     parentRoomId?: string;
     initialInvite?: string;
+    externalWorkScope?: string;
   },
 ) {
   const domain = owner.getDomain();
@@ -99,6 +104,9 @@ export async function ensureRoom(
       preset: Preset.PrivateChat,
       creation_content: {
         "m.federate": false,
+        ...(options.externalWorkScope
+          ? { [externalWorkScopeField]: options.externalWorkScope }
+          : {}),
         ...(options.parentRoomId
           ? { [parentRoomField]: options.parentRoomId }
           : {}),
@@ -107,13 +115,14 @@ export async function ensureRoom(
     }));
     created = true;
   }
-  if (!created && options.parentRoomId) {
+  if (!created && (options.parentRoomId || options.externalWorkScope)) {
     const creation = await owner.getStateEvent(
       roomId,
       EventType.RoomCreate,
       "",
     );
     if (
+      creation[externalWorkScopeField] !== options.externalWorkScope ||
       creation[parentRoomField] !== options.parentRoomId ||
       creation["org.hutian.agents-chat.kind"] !== options.kind
     )

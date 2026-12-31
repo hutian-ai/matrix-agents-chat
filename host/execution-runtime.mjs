@@ -567,11 +567,20 @@ export async function runExecution(argv, shared) {
         !/^http:\/\/127\.0\.0\.1:\d{2,5}\/api\/[a-z-]+$/.test(
           callerBridge.url,
         ) ||
-        !/^[a-f0-9]{64}$/.test(callerBridge.token)
+        !/^[a-f0-9]{64}$/.test(callerBridge.token) ||
+        callerBridge.url.endsWith("/api/work-context-tools") !==
+          !!callerBridge.externalWorkScope
       )
         throw new Error("caller_bridge_invalid");
-      if (!waiting || plan || prior) {
+      if (!waiting || plan || prior || callerBridge.externalWorkScope) {
         const catalog = await callerRequest({ action: "describe" });
+        if (
+          callerBridge.externalWorkScope &&
+          (catalog.externalWorkScope !== callerBridge.externalWorkScope ||
+            !Array.isArray(catalog.definitions) ||
+            catalog.definitions.length)
+        )
+          throw new Error("caller_grant_changed");
         if (
           plan?.directHistory ||
           (plan?.mode === "shared" &&
@@ -1161,6 +1170,39 @@ export async function runExecution(argv, shared) {
         );
         if (command?.kind === "stop") throw new Error("continuation_cancelled");
       }
+    }
+    // Preparation and queue retries may outlive the delegation. Never submit
+    // a private text turn with a resumed session or a broader tool catalog.
+    if (callerBridge?.externalWorkScope) {
+      const caps = provider.capabilities;
+      if (
+        !workspaceDshModel ||
+        !isReadOnlyMode(input.provider, input.config?.mode) ||
+        caps?.protocol !== "pi-rpc" ||
+        !caps.exactFinalAnswer ||
+        caps.callerSkills !== false ||
+        caps.desktopTools !== "disabled" ||
+        caps.permissionInteractions?.length !== 0 ||
+        input.tools?.definitions.length !== 0 ||
+        input.sessionKey ||
+        input.retainSession ||
+        input.resumeSessionId ||
+        input.previousRunId ||
+        input.codexRouting ||
+        prior ||
+        directoryBinding ||
+        attachments.length ||
+        images.length ||
+        paths.length
+      )
+        throw new Error("caller_grant_changed");
+      const live = await callerRequest({ action: "describe" });
+      if (
+        live.externalWorkScope !== callerBridge.externalWorkScope ||
+        !Array.isArray(live.definitions) ||
+        live.definitions.length
+      )
+        throw new Error("caller_grant_changed");
     }
     admissionCall = "execute";
     attempted = true;

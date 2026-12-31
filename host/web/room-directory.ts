@@ -12,6 +12,7 @@ import {
   archivedRoomTag,
   isRoomArchived,
   parentRoomField,
+  externalWorkScopeField,
 } from "../../src/room.js";
 
 const metadata = [
@@ -108,12 +109,20 @@ function directoryEntry(
   const creation = field("m.room.create");
   if (!creation || state.some((e) => e.type === "m.room.encryption")) return;
   const parent = creation[parentRoomField];
+  const externalWorkScope = creation[externalWorkScopeField];
+  if (
+    externalWorkScope !== undefined &&
+    (typeof externalWorkScope !== "string" ||
+      !/^[a-f0-9]{64}$/.test(externalWorkScope))
+  )
+    return;
   const name = field("m.room.name")?.name;
   const kind = creation["org.hutian.agents-chat.kind"];
   const topic = kind === "channel" && field("m.room.topic")?.topic;
   return {
     id,
     archived,
+    ...(externalWorkScope ? { externalWorkScope } : {}),
     name: typeof name === "string" && name.trim() ? name : id,
     kind: kind === "direct" || kind === "channel" ? kind : "group",
     ...(typeof topic === "string" && topic ? { topic } : {}),
@@ -174,6 +183,7 @@ async function changedRooms(
 
 export interface DirectoryRoom {
   id: string;
+  externalWorkScope?: string;
   name: string;
   kind: "direct" | "group" | "channel";
   archived: boolean;
