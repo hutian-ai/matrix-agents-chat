@@ -14,6 +14,11 @@ export type OutputProgress =
       total: number;
     };
 export function publicOutputLinks(directory: string, text: string): string;
+export function outputReferences(
+  outputDirectory: string,
+  messages: readonly { phase?: string; text?: string }[],
+  deliveryFile?: string,
+): Map<string, string>;
 export function outputIssue(error: unknown): OutputIssue;
 export function readStoredOutput(
   directory: string,

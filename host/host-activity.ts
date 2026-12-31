@@ -1,4 +1,6 @@
 import { applySyncedHistory } from "./activity-sync.js";
+import { currentAttempt } from "./continuation.js";
+import { outputReferences } from "./output-transfer.mjs";
 import { createHash } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import lockfile from "proper-lockfile";
@@ -11,13 +13,17 @@ import {
   HostRequestError,
 } from "./execution-host.js";
 
-// A lost worker may leave a live snapshot even after the coordinator
-// recovered the result. Only use a pair of timestamps from the same clock.
-// A continuation's last attempt alone cannot time the entire job.
-async function recoveredTiming(
+// Reconcile only the read projection. Never rewrite an interrupted worker's
+// snapshot or treat the absence of transferred files as proof of no delivery.
+async function recoveredActivity(
   directory: string,
-  runId: string,
-  provider?: string,
+  job: {
+    runId: string;
+    provider?: string | undefined;
+    nodeId?: string | undefined;
+  },
+  attemptId: string | undefined,
+  checkOutputs: boolean,
 ) {
   const status = await readFile(
     resolve(directory, "status.stdout.json"),
@@ -26,26 +32,71 @@ async function recoveredTiming(
     .then((text) => JSON.parse(text))
     .catch(() => null);
   if (
-    !provider ||
-    status?.runId !== runId ||
-    status.provider !== provider ||
-    status.attemptId ||
+    !job.provider ||
+    status?.runId !== job.runId ||
+    status.provider !== job.provider ||
+    (status.nodeId !== undefined && status.nodeId !== job.nodeId) ||
+    status.attemptId !== attemptId ||
     status.state !== "completed" ||
-    (status.result?.runId !== undefined && status.result.runId !== runId)
+    (status.result?.runId !== undefined &&
+      status.result.runId !== (attemptId ?? job.runId))
   )
     return;
+  const recovered: {
+    startedAt?: string;
+    finishedAt?: string;
+    outputsState?: "none";
+  } = {};
+  // A continuation's last attempt alone cannot time the entire job.
   const { startedAt, finishedAt } = status.timing ?? {};
   if (
+    !attemptId &&
     Number.isSafeInteger(startedAt) &&
     Number.isSafeInteger(finishedAt) &&
     startedAt > 0 &&
     finishedAt >= startedAt &&
     Number.isFinite(new Date(finishedAt).getTime())
   )
-    return {
+    Object.assign(recovered, {
       startedAt: new Date(startedAt).toISOString(),
       finishedAt: new Date(finishedAt).toISOString(),
-    };
+    });
+  const result = status.result;
+  if (
+    checkOutputs &&
+    status.detailsExpired === false &&
+    result?.state === "completed" &&
+    result.runId === (attemptId ?? job.runId) &&
+    Array.isArray(result.messages) &&
+    result.messages.some(
+      (m: { phase?: string; text?: string }) =>
+        m?.phase === "final_answer" &&
+        typeof m.text === "string" &&
+        m.text.trim(),
+    )
+  ) {
+    try {
+      const attempt = await currentAttempt(directory, job.runId);
+      if (attempt.runId !== result.runId) return recovered;
+      const input = JSON.parse(
+        await readFile(resolve(attempt.folder, "execution-input.json"), "utf8"),
+      );
+      // Match the normal execution path, including explicitly declared files.
+      if (
+        input.runId === attempt.runId &&
+        input.provider === job.provider &&
+        !outputReferences(
+          input.outputDirectory,
+          result.messages,
+          input.deliveryFile,
+        ).size
+      )
+        recovered.outputsState = "none";
+    } catch {
+      // Leave incomplete or mismatched receipts available for manual checks.
+    }
+  }
+  return recovered;
 }
 
 export async function readHostActivity(
@@ -74,13 +125,29 @@ export async function readHostActivity(
         value.outputsState = "unconfirmed";
         value.outputsIssue = "unconfirmed";
       }
-      if (confirmed === "completed" && !value.finishedAt && !value.attemptId) {
-        const timing = await recoveredTiming(
+      const checkOutputs =
+        !value.outputProgress &&
+        !value.outputsIssue &&
+        !value.outputs?.length &&
+        (!value.outputsState ||
+          value.outputsState === "pending" ||
+          value.outputsState === "unconfirmed");
+      if (
+        confirmed === "completed" &&
+        (checkOutputs || (!value.finishedAt && !value.attemptId))
+      ) {
+        const recovered = await recoveredActivity(
           directory,
-          job.runId,
-          job.provider,
+          job,
+          value.attemptId,
+          checkOutputs,
         );
-        if (timing) Object.assign(value, timing);
+        if (recovered?.outputsState)
+          value.outputsState = recovered.outputsState;
+        if (!value.finishedAt && recovered?.finishedAt) {
+          value.startedAt = recovered.startedAt;
+          value.finishedAt = recovered.finishedAt;
+        }
       }
       value.state = confirmed;
       value.steering = false;

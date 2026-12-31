@@ -28,6 +28,7 @@ import { basename, dirname, posix, resolve, win32 } from "node:path";
 import { parseArgs } from "node:util";
 import { isMainThread } from "node:worker_threads";
 import { randomUUID, createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import writeFileAtomic from "write-file-atomic";
 import { contextOverflow, missingLaunchPath } from "./runtime-failure.mjs";
 import { isReadOnlyMode, isWorkspaceDshModel } from "./runtime-inventory.mjs";
@@ -83,6 +84,7 @@ export async function runExecution(argv, shared) {
     flushing = Promise.resolve(),
     attempted = false,
     nativeStarted = false,
+    stopRequested = false,
     active = true;
   const directory = values["interaction-dir"];
   const prior = values["continue-from"];
@@ -182,6 +184,7 @@ export async function runExecution(argv, shared) {
         )
           continue;
         if (prior && item.attemptId !== values["run-id"]) continue;
+        if (item.kind === "stop") stopRequested = true;
         if (item.kind === "steer" && item.queueId) {
           // Competes with withdrawal by the queue. A claimed command can
           // never be picked up again, including by a later native attempt.
@@ -720,20 +723,14 @@ export async function runExecution(argv, shared) {
     if (retry) admissionCall = "connect";
     client = shared.connection;
     await client.ready;
-    const peer = client.node(identity.nodeId),
-      boot = peer?.daemonId;
+    let peer = client.node(identity.nodeId);
+    const boot = peer?.daemonId;
     if (!peer?.connected || !boot) throw new Error("runtime_unavailable");
     admissionCall = undefined;
     let workspaceDshModel;
     let refreshHistory = false;
-    const handleCallback = async (call, context) => {
-      if (
-        !active ||
-        call.runId !== input.runId ||
-        context.nodeId !== peer.nodeId ||
-        context.daemonId !== boot
-      )
-        throw new Error("callback_expired");
+    let startupKey;
+    const applyCallback = async (call, context) => {
       // Completions contain the full conversation. Never append them to the
       // activity log, propagate raw parser errors or retry an uncertain POST.
       if (call.kind === "dshCompletion") {
@@ -960,10 +957,37 @@ export async function runExecution(argv, shared) {
       }
       return null;
     };
+    let readyReply, readySession;
+    const handleCallback = (call, context) => {
+      if (
+        !active ||
+        context.signal.aborted ||
+        call.runId !== input.runId ||
+        context.nodeId !== peer.nodeId ||
+        context.daemonId !== boot
+      )
+        throw new Error("callback_expired");
+      if (call.kind === "ready") {
+        // The connection may have failed after the session was recorded but
+        // before the device received the acknowledgement. Share that exact
+        // write (including its rejection), never append a second ready.
+        if (!readyReply) {
+          readySession = call.payload?.sessionId;
+          readyReply = applyCallback(call, context);
+        } else if (!readySession || readySession !== call.payload?.sessionId) {
+          throw new Error("session_identity_unconfirmed");
+        }
+        return readyReply;
+      }
+      // Once the turn is live, or a non-observation callback could have
+      // effects, the normal receipt reconciliation path owns recovery.
+      if (readyReply || call.kind !== "event") startupKey = undefined;
+      return applyCallback(call, context);
+    };
     remove = shared.subscribe(peer, input.runId, handleCallback);
     let polling = false;
     timer = setInterval(() => {
-      if (!polling) {
+      if (!polling && (!startupKey || peer.connected)) {
         polling = true;
         void commands(peer)
           .catch(() => {})
@@ -1140,11 +1164,52 @@ export async function runExecution(argv, shared) {
     }
     admissionCall = "execute";
     attempted = true;
-    const response = await peer.request(
-      "execute",
-      executionInput,
-      Number(values["timeout-ms"] || 3600000),
-    );
+    // The handoff key exists only in this live host and the admitted
+    // process. A saved receipt (or a new worker) cannot start an old prompt.
+    if (inventory.startupAttach === 1 && !workspaceDshModel)
+      startupKey = randomUUID();
+    const timeout = Number(values["timeout-ms"] || 3600000);
+    const deadline = Date.now() + timeout;
+    let response;
+    try {
+      response = await peer.request(
+        "execute",
+        startupKey ? { ...executionInput, startupKey } : executionInput,
+        timeout,
+      );
+    } catch (error) {
+      if (!startupKey || peer.connected) throw error;
+      // A broken execute RPC is never evidence of non-admission. Wait for
+      // the same daemon, then subscribe to the existing startup exactly once.
+      // A failed handoff must go to receipt reconciliation, never the queue.
+      admissionCall = undefined;
+      remove();
+      remove = undefined;
+      const until = Math.min(deadline, Date.now() + 120_000);
+      let next = client.node(identity.nodeId);
+      while (!next?.connected && Date.now() < until) {
+        void client.ready.catch(() => {});
+        await delay(1000);
+        next = client.node(identity.nodeId);
+      }
+      if (!next?.connected || next.daemonId !== boot || !startupKey)
+        throw error;
+      // Process a stop queued during the outage before releasing ready.
+      await commands(next);
+      if (stopRequested || !next.connected || Date.now() >= until) throw error;
+      peer = next;
+      remove = shared.subscribe(peer, input.runId, handleCallback);
+      admissionCall = "execute";
+      try {
+        response = await peer.request(
+          "attachStartup",
+          { runId: input.runId, startupKey },
+          deadline - Date.now(),
+        );
+      } finally {
+        admissionCall = undefined;
+      }
+    }
     admissionCall = undefined;
     if (
       response.provider !== input.provider ||
