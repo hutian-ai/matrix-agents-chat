@@ -52,6 +52,8 @@ import {
   HostRequestError,
   hasModelLabel,
   inspectHostRequest,
+  deliverMemberReport,
+  validMemberReport,
   deliverPreparedReply,
   jobLocation,
   type HostContext,
@@ -2166,6 +2168,22 @@ async function main() {
       threadOf(source) ?? (room.kind === "channel" ? eventId : null),
       context,
     );
+  });
+  app.post("/api/agent/report", async (event) => {
+    if (!isolatedWork) reject(403, "当前宿主未启用独立工作会话。");
+    const body = await readBody<unknown>(event);
+    if (!validMemberReport(body)) reject(400, "汇报请求格式有误。");
+    const { agent } = await messageId(body);
+    try {
+      return await deliverMemberReport(
+        agent.client,
+        human.getSafeUserId(),
+        body,
+      );
+    } catch (error) {
+      if (error instanceof HostRequestError) reject(409, error.message);
+      throw error;
+    }
   });
   app.post("/api/agent/deliver", async (event) => {
     const body = await readBody<Record<string, unknown>>(event);

@@ -45,7 +45,11 @@ import {
   threadOf,
   sendMessage,
 } from "../src/message.js";
-import { assertPlaintextRoom } from "../src/room.js";
+import {
+  assertPlaintextRoom,
+  externalWorkScopeField,
+  parentRoomField,
+} from "../src/room.js";
 import { stageChatFile, type ChatFile } from "./chat-files.js";
 import { chatFileBytes } from "./chat-media.js";
 import { attachmentHistory } from "./attachment-history.js";
@@ -500,6 +504,174 @@ export function jobLocation(
     scope,
     directory: resolve(localRoot, ".local/agent-host", scope),
   };
+}
+
+type DeliveredTurn = {
+  roomId: string;
+  eventId: string;
+  runId: string;
+  replyEventId: string;
+};
+type MemberReport = DeliveredTurn & {
+  agentId: string;
+  workId: string;
+  report: DeliveredTurn & { scope: string };
+};
+
+export function validMemberReport(value: unknown): value is MemberReport {
+  const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+  function turn(input: unknown, size: number): input is DeliveredTurn {
+    if (!input || typeof input !== "object" || Array.isArray(input))
+      return false;
+    const fields = input as Record<string, unknown>;
+    return (
+      Object.keys(input).length === size &&
+      typeof fields.roomId === "string" &&
+      /^![^\s]{1,499}$/.test(fields.roomId) &&
+      typeof fields.runId === "string" &&
+      uuid.test(fields.runId) &&
+      typeof fields.eventId === "string" &&
+      /^\$[^\s]{1,499}$/.test(fields.eventId) &&
+      typeof fields.replyEventId === "string" &&
+      /^\$[^\s]{1,499}$/.test(fields.replyEventId)
+    );
+  }
+  return (
+    turn(value, 7) &&
+    "agentId" in value &&
+    typeof value.agentId === "string" &&
+    !!value.agentId &&
+    "workId" in value &&
+    typeof value.workId === "string" &&
+    uuid.test(value.workId) &&
+    "report" in value &&
+    turn(value.report, 5) &&
+    "scope" in value.report &&
+    typeof value.report.scope === "string" &&
+    /^[a-f0-9]{64}$/.test(value.report.scope) &&
+    value.report.roomId !== value.roomId &&
+    value.report.runId !== value.runId
+  );
+}
+
+// Only an existing, completed response from this same agent may be relayed.
+// The original reply remains the receipt of the initiating turn.
+export async function deliverMemberReport(
+  agent: MatrixClient,
+  owner: string,
+  input: MemberReport,
+) {
+  const member = agent.getSafeUserId();
+  const device = agent.getDeviceId();
+  const { roomId, eventId, report } = input;
+  const original = jobLocation(agent, roomId, eventId);
+  const source = jobLocation(agent, report.roomId, report.eventId);
+  const invalid = () =>
+    new HostRequestError("无法核对原私聊、汇报运行或接收范围。");
+  async function verified(
+    turn: DeliveredTurn,
+    location: ReturnType<typeof jobLocation>,
+    expectedScope?: string,
+  ) {
+    const [job, creation, members, request, reply] = await Promise.all([
+      readFile(resolve(location.directory, "job.json"), "utf8").then(
+        (data): Job => JSON.parse(data),
+      ),
+      agent.getStateEvent(turn.roomId, EventType.RoomCreate, ""),
+      agent.getJoinedRoomMembers(turn.roomId),
+      agent.fetchRoomEvent(turn.roomId, turn.eventId),
+      agent.fetchRoomEvent(turn.roomId, turn.replyEventId),
+      assertPlaintextRoom(agent, turn.roomId),
+    ]);
+    if (
+      !device ||
+      member === owner ||
+      job.version !== 1 ||
+      job.scope !== location.scope ||
+      job.roomId !== turn.roomId ||
+      job.agentDeviceId !== device ||
+      job.runId !== turn.runId ||
+      job.replyEventId !== turn.replyEventId ||
+      job.threadRootId ||
+      job.voiceCall ||
+      job.skipped ||
+      job.deliveryKeyHash ||
+      creation["org.hutian.agents-chat.kind"] !== "direct" ||
+      creation[parentRoomField] !== undefined ||
+      creation[externalWorkScopeField] !== expectedScope ||
+      Object.keys(members.joined).length !== 2 ||
+      !Object.hasOwn(members.joined, owner) ||
+      !Object.hasOwn(members.joined, member) ||
+      request.event_id !== turn.eventId ||
+      request.sender !== owner ||
+      request.type !== EventType.RoomMessage ||
+      request.content?.msgtype !== MsgType.Text ||
+      typeof request.content.body !== "string" ||
+      !request.content.body.trim() ||
+      threadOf(request) ||
+      reply.event_id !== turn.replyEventId ||
+      reply.sender !== member ||
+      reply.type !== EventType.RoomMessage ||
+      reply.content?.msgtype !== MsgType.Text ||
+      reply.content["m.relates_to"]?.["m.in_reply_to"]?.event_id !==
+        turn.eventId ||
+      typeof reply.content.body !== "string" ||
+      !reply.content.body.trim() ||
+      threadOf(reply)
+    )
+      throw invalid();
+    return reply.content.body;
+  }
+  const release = await lockfile.lock(original.directory);
+  try {
+    const [, text] = await Promise.all([
+      verified(input, original),
+      verified(report, source, report.scope),
+    ]);
+    if (Buffer.byteLength(text) > 48000) throw invalid();
+    const key = createHash("sha256")
+      .update(
+        JSON.stringify([
+          original.scope,
+          device,
+          input.runId,
+          input.replyEventId,
+          input.workId,
+          source.scope,
+          report.scope,
+          report.runId,
+          report.replyEventId,
+        ]),
+      )
+      .digest("hex");
+    const file = resolve(original.directory, "member-report.json");
+    if (!(await exists(file))) {
+      await writeFileAtomic(file, JSON.stringify({ key, text }), {
+        mode: 0o600,
+      });
+    }
+    const frozen = JSON.parse(await readFile(file, "utf8"));
+    if (frozen.key !== key || frozen.text !== text) throw invalid();
+    if (frozen.eventId !== undefined) {
+      if (typeof frozen.eventId !== "string" || !frozen.eventId.startsWith("$"))
+        throw invalid();
+      return { eventId: frozen.eventId };
+    }
+    const sent = await sendMessage(agent, {
+      roomId,
+      replyTo: eventId,
+      text,
+      transactionId: `execution-report-${original.scope}`,
+    });
+    await writeFileAtomic(
+      file,
+      JSON.stringify({ key, text, eventId: sent.event_id }),
+      { mode: 0o600 },
+    );
+    return { eventId: sent.event_id };
+  } finally {
+    await release();
+  }
 }
 
 /** The caller confirms its deliverables before releasing a prepared reply.
