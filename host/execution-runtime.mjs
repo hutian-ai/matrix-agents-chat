@@ -681,6 +681,13 @@ export async function runExecution(argv, shared) {
         }
       }
     }
+    if (
+      callerBridge?.externalWorkScope &&
+      !reservedWorkspaceModel(input.model)
+    ) {
+      // A retry must still require the daemon's isolated adapter, even after a restart.
+      input.config = { ...input.config, isolatedText: "required" };
+    }
     if (transfer && !waiting)
       await atomic(resolve(directory, "chat-transfer.json"), transfer);
     await mkdir(dirname(resolve(values.receipt)), {
@@ -1176,13 +1183,20 @@ export async function runExecution(argv, shared) {
     if (callerBridge?.externalWorkScope) {
       const caps = provider.capabilities;
       if (
-        !workspaceDshModel ||
         !isReadOnlyMode(input.provider, input.config?.mode) ||
-        caps?.protocol !== "pi-rpc" ||
-        !caps.exactFinalAnswer ||
-        caps.callerSkills !== false ||
-        caps.desktopTools !== "disabled" ||
-        caps.permissionInteractions?.length !== 0 ||
+        !caps?.exactFinalAnswer ||
+        (workspaceDshModel
+          ? caps.protocol !== "pi-rpc" ||
+            caps.callerSkills !== false ||
+            caps.desktopTools !== "disabled" ||
+            caps.permissionInteractions?.length !== 0
+          : caps.isolatedText !== true ||
+            input.config.isolatedText !== "required" ||
+            !input.model ||
+            input.model !== values.model ||
+            !provider.models.includes(input.model) ||
+            (input.provider === "codex" &&
+              input.config.nativeMemory !== "disabled")) ||
         input.tools?.definitions.length !== 0 ||
         input.sessionKey ||
         input.retainSession ||
