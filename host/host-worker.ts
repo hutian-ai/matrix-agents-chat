@@ -705,10 +705,24 @@ async function checkingSlots(entries: Queued[], running: Operation[]) {
 // Treat availability as one hint for a serialized pump, never as a grant.
 // Only the selected row may consume it under the ordinary queue lock.
 export function watchHostCapacity(pump: () => void) {
-  const waiting = new Map<string, { available: boolean }>();
+  // One long poll per node replaces busy retries from each queued worker.
+  // The device answers within 3s (RPC deadline 5.5s). A stalled read must
+  // not suppress the persisted retry, even if the owner never disconnects.
+  const freshnessMs = 6500;
+  const waiting = new Map<
+    string,
+    { available: boolean; freshUntil: number; recheckAt: number }
+  >();
   async function wait(nodeId: string) {
     if (waiting.has(nodeId)) return;
-    const token = { available: false };
+    const now = performance.now();
+    const token = {
+      available: false,
+      freshUntil: now + freshnessMs,
+      // Revalidate through ordinary admission even if a peer keeps
+      // reporting busy indefinitely. Only one worker can win this check.
+      recheckAt: now + 90_000,
+    };
     waiting.set(nodeId, token);
     try {
       while (waiting.get(nodeId) === token) {
@@ -722,10 +736,12 @@ export function watchHostCapacity(pump: () => void) {
           pump();
           return;
         }
+        token.freshUntil = performance.now() + freshnessMs;
       }
     } catch {
-      // Old or disconnected devices keep the durable retry.
-      if (waiting.get(nodeId) === token) waiting.delete(nodeId);
+      // Let the next pass fall back to the durable deadline. Deleting here
+      // would mistake an unsupported device for a newly watched one.
+      token.freshUntil = 0;
     }
   }
   void mkdir(queueDirectory, { recursive: true, mode: 0o700 })
@@ -753,11 +769,23 @@ export function watchHostCapacity(pump: () => void) {
       const node = capacityNode(q);
       if (node && q.state === "queued" && !checking.has(node)) nodes.add(node);
     }
-    for (const [node, token] of waiting) {
-      if (token.available && nodes.has(node)) available.add(node);
-      if (token.available || !nodes.has(node)) waiting.delete(node);
+    const now = performance.now();
+    for (const node of waiting.keys())
+      if (!nodes.has(node)) waiting.delete(node);
+    for (const node of nodes) {
+      const token = waiting.get(node);
+      if (!token) {
+        // A previous slot was consumed. Its siblings may already be overdue.
+        // Wait for the new read before letting another worker try admission.
+        checking.add(node);
+        void wait(node);
+      } else if (token.available) {
+        available.add(node);
+        waiting.delete(node);
+      } else if (now < token.freshUntil && now < token.recheckAt) {
+        checking.add(node);
+      } else waiting.delete(node);
     }
-    for (const node of nodes) if (!available.has(node)) void wait(node);
     return { checking, available, claim: (node) => waiting.delete(node) };
   };
 }
@@ -889,7 +917,7 @@ export async function pumpHostQueue(
       // Invalidate the outstanding read before this worker can take a slot.
       const node = capacityNode(item);
       if (node) capacity?.claim(node);
-      if (item.retryAfter && item.retryAfter > Date.now()) {
+      if (item.retryAfter && node && capacity?.available.has(node)) {
         // The worker rechecks the durable deadline and the queue revision.
         delete item.retryAfter;
         await saveItem(item);
