@@ -434,9 +434,9 @@ export function roomDirectory<T>(
     }
     since = delta.next_batch;
     reconciling = false;
-    if (initial) notify();
+    if (initial) return;
     // Read markers in rooms without topics affect only the directory.
-    else if (previewIds) notify(timelines, previewIds);
+    if (previewIds) notify(timelines, previewIds);
     else if (changed.length || removed.size) notify(timelines);
   }
 
@@ -472,8 +472,31 @@ export function roomDirectory<T>(
         rows = snapshot(batch);
         cursor = batch.next_batch;
       }
-      foreground[source]++;
-      await apply(await incremental(cursor), initial);
+      // Synapse can replay a cached initial response followed by several
+      // cached deltas after a host replacement. Even an empty delta can
+      // advance the cursor. Publish only once after catching up.
+      for (let batch = 0; ; batch++) {
+        foreground[source]++;
+        const delta = await incremental(cursor);
+        await apply(delta, initial);
+        if (!initial) return;
+        if (delta.next_batch === cursor) break;
+        cursor = delta.next_batch;
+        if (batch === 7) {
+          // A busy server may keep advancing. Bound the initial wait and
+          // check current membership before exposing the partial index.
+          const joined = new Set((await client.getJoinedRooms()).joined_rooms);
+          for (const id of rows.keys()) if (!joined.has(id)) rows.delete(id);
+          const missing = new Set([...joined].filter((id) => !rows.has(id)));
+          if (missing.size) {
+            const current = await changedRooms(client, missing, cursor);
+            for (const [id, room] of current)
+              if (missing.has(id)) rows.set(id, room);
+          }
+          break;
+        }
+      }
+      notify();
     }).then(() => rows);
     return pending;
   }

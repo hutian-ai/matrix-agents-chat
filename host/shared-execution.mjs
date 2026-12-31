@@ -351,16 +351,29 @@ function callOwner(path, args) {
   });
 }
 
+// A killed worker can leave a fresh lock. Stay within the API's startup
+// deadline and only retry acquisition, never controller startup or a job.
+async function acquireController(account) {
+  const stale = 10000;
+  const deadline = Date.now() + stale + 1500;
+  for (;;) {
+    try {
+      return await lockfile.lock(directory, { stale, update: 2000 });
+    } catch (error) {
+      if (!account || error.code !== "ELOCKED" || Date.now() >= deadline)
+        throw error;
+      await delay(250);
+    }
+  }
+}
+
 // Account workers inherit neither a process-wide relay address nor the
 // installation's controller credentials. Only the API opens this worker.
 async function ownConnection(account) {
   checkSocket();
   if (!account) process.umask(0o077);
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  const release = await lockfile.lock(directory, {
-    stale: 10000,
-    update: 2000,
-  });
+  const release = await acquireController(account);
   await recoverInputFiles(directory);
   // Only the host selects data-path discovery. Neither a task nor an
   // invitation can provide an address, a STUN server or a listening port.
