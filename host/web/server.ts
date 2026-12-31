@@ -67,6 +67,7 @@ import {
   prepareHostWorker,
   startHostStandby,
   pumpHostQueue,
+  watchHostCapacity,
   changeQueuedRequest,
   insertQueuedRequest,
   movableQueue,
@@ -2843,13 +2844,14 @@ async function main() {
   });
   let pumping = false;
   let pumpAgain = false;
+  const observeCapacity = watchHostCapacity(pump);
   function pump() {
     if (pumping) {
       pumpAgain = true;
       return;
     }
     pumping = true;
-    void pumpHostQueue(agents)
+    void pumpHostQueue(agents, observeCapacity)
       .catch(() => {})
       .finally(() => {
         pumping = false;

@@ -5,6 +5,10 @@ export function executionIdentity(): Promise<{
   endpoint: string;
 }>;
 export function superviseExecution(): () => void;
+export function readExecution(query: {
+  kind: "waitForExecutionSlot";
+  nodeId: string;
+}): Promise<{ available: boolean }>;
 interface OriginalRun {
   receipt: string;
   runId: string;

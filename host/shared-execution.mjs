@@ -51,6 +51,22 @@ const readErrors = new Set([
 async function readExecutionState(query, shared) {
   const { identity: options, connection: client } = shared;
   if (query.kind === "identity") return options;
+  if (query.kind === "waitForExecutionSlot") {
+    await client.ready;
+    if (!query.nodeId) throw Error("invalid_request");
+    const peer = client.node(query.nodeId);
+    if (!peer?.connected) throw Error("device_offline");
+    const daemon = peer.daemonId;
+    const result = await peer.request("waitForExecutionSlot", {}, 5500);
+    if (
+      !peer.connected ||
+      peer !== client.node(query.nodeId) ||
+      peer.daemonId !== daemon ||
+      typeof result?.available !== "boolean"
+    )
+      throw Error("execution_unconfirmed");
+    return { available: result.available };
+  }
   if (query.kind === "inventory") {
     await client.ready;
     return {

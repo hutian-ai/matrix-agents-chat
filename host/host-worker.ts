@@ -2,7 +2,8 @@ import { matrixTraffic } from "./matrix-traffic.js";
 import { localRoot as root } from "../src/local-root.mjs";
 import { fork } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, watch } from "node:fs";
+import { readExecution } from "./shared-execution.mjs";
 import {
   lstat,
   mkdir,
@@ -660,7 +661,76 @@ function ready(item: Queued, entries: Queued[], running: Operation[]) {
   );
 }
 
-export async function pumpHostQueue(registered?: readonly AgentProfile[]) {
+// A capacity signal only shortens the next eligible retry. Never claim a
+// request from a notification: pump and the worker still check the live row,
+// predecessors, identity, cancellation and the original admission receipt.
+export function watchHostCapacity(pump: () => void) {
+  const waiting = new Set<string>();
+  function blocked(q: Queued) {
+    return (
+      q.state === "queued" &&
+      q.waitReason === "device_busy" &&
+      (q.retryAfter ?? 0) > Date.now()
+    );
+  }
+  async function wait(nodeId: string, id: string) {
+    if (waiting.has(nodeId)) return;
+    waiting.add(nodeId);
+    try {
+      for (;;) {
+        const hint = await readExecution({
+          kind: "waitForExecutionSlot",
+          nodeId,
+        });
+        if (hint.available) break;
+        const row = await queueEntry(id + ".json");
+        if (!row || row.context?.nodeId !== nodeId || !blocked(row)) return;
+      }
+      const release = await lockQueue();
+      try {
+        const entries = await queueEntries();
+        const next = entries.find(
+          (q) => q.context?.nodeId === nodeId && blocked(q),
+        );
+        if (!next) return;
+        delete next.retryAfter;
+        await saveItem(next);
+      } finally {
+        await release();
+      }
+      pump();
+    } catch {
+      // Old devices, disconnected peers, and missed events keep the durable retry.
+    } finally {
+      waiting.delete(nodeId);
+    }
+  }
+  function observe(q: Queued | null) {
+    if (q?.context?.nodeId && /^[\da-f-]{36}$/i.test(q.id) && blocked(q))
+      void wait(q.context.nodeId, q.id);
+  }
+  void mkdir(queueDirectory, { recursive: true, mode: 0o700 })
+    .then(() => {
+      const watcher = watch(
+        queueDirectory,
+        { persistent: false },
+        (_, name) => {
+          if (name && /^[\da-f-]{36}\.json$/i.test(name))
+            void queueEntry(name)
+              .then(observe)
+              .catch(() => {});
+        },
+      );
+      watcher.on("error", () => watcher.close());
+    })
+    .catch(() => {});
+  return observe;
+}
+
+export async function pumpHostQueue(
+  registered?: readonly AgentProfile[],
+  observe?: (q: Queued) => void,
+) {
   // Older workers own an exclusive connection until their original run ends.
   if (await legacyHostRequest()) return;
   // This first read is only a hint. Recheck under the queue lock before dispatch.
@@ -669,6 +739,7 @@ export async function pumpHostQueue(registered?: readonly AgentProfile[]) {
     queueEntries(),
     activeHostRequests(),
   ]);
+  if (observe) pending.forEach(observe);
   const work = pending.some(
     (item) => expired(item) || ready(item, pending, running),
   );
