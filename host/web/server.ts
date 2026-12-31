@@ -2174,11 +2174,17 @@ async function main() {
     const body = await readBody<unknown>(event);
     if (!validMemberReport(body)) reject(400, "汇报请求格式有误。");
     const { agent } = await messageId(body);
+    const report = body.report;
+    const delegate =
+      "agentId" in report && report.agentId
+        ? await requireAgent(report.roomId, report.agentId)
+        : undefined;
     try {
       return await deliverMemberReport(
         agent.client,
         human.getSafeUserId(),
         body,
+        delegate,
       );
     } catch (error) {
       if (error instanceof HostRequestError) reject(409, error.message);

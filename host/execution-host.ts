@@ -515,7 +515,12 @@ type DeliveredTurn = {
 type MemberReport = DeliveredTurn & {
   agentId: string;
   workId: string;
-  report: DeliveredTurn & { scope: string };
+  report:
+    | { failure: "failed" }
+    | (DeliveredTurn & { scope: string } & (
+          | { agentId: string; digest: string }
+          | { agentId?: never; digest?: never }
+        ));
 };
 
 export function validMemberReport(value: unknown): value is MemberReport {
@@ -536,52 +541,71 @@ export function validMemberReport(value: unknown): value is MemberReport {
       /^\$[^\s]{1,499}$/.test(fields.replyEventId)
     );
   }
+  if (
+    !turn(value, 7) ||
+    !("agentId" in value) ||
+    typeof value.agentId !== "string" ||
+    !value.agentId ||
+    !("workId" in value) ||
+    typeof value.workId !== "string" ||
+    !uuid.test(value.workId) ||
+    !("report" in value)
+  )
+    return false;
+  const report = value.report;
+  if (!report || typeof report !== "object" || Array.isArray(report))
+    return false;
+  if ("failure" in report)
+    return Object.keys(report).length === 1 && report.failure === "failed";
+  const hash = /^[a-f0-9]{64}$/;
+  const relay = "agentId" in report || "digest" in report;
   return (
-    turn(value, 7) &&
-    "agentId" in value &&
-    typeof value.agentId === "string" &&
-    !!value.agentId &&
-    "workId" in value &&
-    typeof value.workId === "string" &&
-    uuid.test(value.workId) &&
-    "report" in value &&
-    turn(value.report, 5) &&
-    "scope" in value.report &&
-    typeof value.report.scope === "string" &&
-    /^[a-f0-9]{64}$/.test(value.report.scope) &&
-    value.report.roomId !== value.roomId &&
-    value.report.runId !== value.runId
+    turn(report, relay ? 7 : 5) &&
+    "scope" in report &&
+    typeof report.scope === "string" &&
+    hash.test(report.scope) &&
+    report.roomId !== value.roomId &&
+    report.runId !== value.runId &&
+    (!relay ||
+      ("agentId" in report &&
+        typeof report.agentId === "string" &&
+        !!report.agentId &&
+        report.agentId !== value.agentId &&
+        "digest" in report &&
+        typeof report.digest === "string" &&
+        hash.test(report.digest)))
   );
 }
 
-// Only an existing, completed response from this same agent may be relayed.
+// Only a verified original response or a fixed failure notice may be relayed.
 // The original reply remains the receipt of the initiating turn.
 export async function deliverMemberReport(
   agent: MatrixClient,
   owner: string,
   input: MemberReport,
+  delegate?: AgentProfile,
 ) {
-  const member = agent.getSafeUserId();
-  const device = agent.getDeviceId();
   const { roomId, eventId, report } = input;
   const original = jobLocation(agent, roomId, eventId);
-  const source = jobLocation(agent, report.roomId, report.eventId);
   const invalid = () =>
     new HostRequestError("无法核对原私聊、汇报运行或接收范围。");
   async function verified(
+    client: MatrixClient,
     turn: DeliveredTurn,
     location: ReturnType<typeof jobLocation>,
     expectedScope?: string,
   ) {
+    const member = client.getSafeUserId();
+    const device = client.getDeviceId();
     const [job, creation, members, request, reply] = await Promise.all([
       readFile(resolve(location.directory, "job.json"), "utf8").then(
         (data): Job => JSON.parse(data),
       ),
-      agent.getStateEvent(turn.roomId, EventType.RoomCreate, ""),
-      agent.getJoinedRoomMembers(turn.roomId),
-      agent.fetchRoomEvent(turn.roomId, turn.eventId),
-      agent.fetchRoomEvent(turn.roomId, turn.replyEventId),
-      assertPlaintextRoom(agent, turn.roomId),
+      client.getStateEvent(turn.roomId, EventType.RoomCreate, ""),
+      client.getJoinedRoomMembers(turn.roomId),
+      client.fetchRoomEvent(turn.roomId, turn.eventId),
+      client.fetchRoomEvent(turn.roomId, turn.replyEventId),
+      assertPlaintextRoom(client, turn.roomId),
     ]);
     if (
       !device ||
@@ -622,25 +646,57 @@ export async function deliverMemberReport(
       throw invalid();
     return reply.content.body;
   }
+  async function content() {
+    // Only the application knows the final state of work that never produced
+    // a reply. Never accept free text or an unconfirmed outcome on this path.
+    if ("failure" in report)
+      return {
+        text: "这次委托未能完成，没有可交付的成果。",
+        proof: ["failed"],
+      };
+    if (
+      report.agentId !== delegate?.id ||
+      (delegate &&
+        (delegate.client.getSafeUserId() === agent.getSafeUserId() ||
+          delegate.client.getHomeserverUrl() !== agent.getHomeserverUrl()))
+    )
+      throw invalid();
+    const client = delegate?.client ?? agent;
+    const source = jobLocation(client, report.roomId, report.eventId);
+    const text = await verified(client, report, source, report.scope);
+    // Keep the original format for existing same-member receipts.
+    const proof = [
+      source.scope,
+      report.scope,
+      report.runId,
+      report.replyEventId,
+    ];
+    if (report.agentId !== undefined) {
+      if (
+        createHash("sha256").update(text, "utf8").digest("hex") !==
+        report.digest
+      )
+        throw invalid();
+      proof.push(report.agentId, report.digest);
+    }
+    return { text, proof };
+  }
   const release = await lockfile.lock(original.directory);
   try {
-    const [, text] = await Promise.all([
-      verified(input, original),
-      verified(report, source, report.scope),
+    const [, { text, proof }] = await Promise.all([
+      verified(agent, input, original),
+      content(),
     ]);
     if (Buffer.byteLength(text) > 48000) throw invalid();
     const key = createHash("sha256")
       .update(
         JSON.stringify([
           original.scope,
-          device,
+          agent.getDeviceId(),
           input.runId,
           input.replyEventId,
           input.workId,
-          source.scope,
-          report.scope,
-          report.runId,
-          report.replyEventId,
+          ...proof,
         ]),
       )
       .digest("hex");
