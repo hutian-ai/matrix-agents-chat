@@ -403,10 +403,14 @@ async function main() {
   function checkingAdmission(
     item: { state: string; waitReason?: string } | undefined,
     activityState?: string,
+    claimed = false,
   ) {
+    // A session lock only confirms the worker started. The first dispatch
+    // can still be refused just like a retry. Do not hide recovery of a
+    // detached job which no longer has a worker or a waiting ticket.
     return (
       item?.state === "dispatching" &&
-      Boolean(item.waitReason) &&
+      (claimed || Boolean(item.waitReason)) &&
       (!activityState ||
         activityState === "starting" ||
         activityState === "queued")
@@ -1355,9 +1359,8 @@ async function main() {
           )));
     const roomQueue = allRoomQueue.filter(inView);
     const checking = new Set<string>();
-    for (const q of roomQueue.filter(
-      (q) => q.state === "dispatching" && q.waitReason,
-    )) {
+    const claimed = new Set(operations.map((op) => op.queueId));
+    for (const q of roomQueue.filter((q) => q.state === "dispatching")) {
       const owner = agents.find((a) => a.id === q.agentId);
       if (owner) {
         const activity = await readHostActivity(
@@ -1365,7 +1368,8 @@ async function main() {
           roomId,
           q.eventId,
         );
-        if (checkingAdmission(q, activity?.state)) checking.add(q.id);
+        if (checkingAdmission(q, activity?.state, claimed.has(q.id)))
+          checking.add(q.id);
       }
     }
     const sources = new Set(
@@ -2770,7 +2774,13 @@ async function main() {
         q.roomId === roomId && q.eventId === eventId && q.agentId === agent.id,
     );
     const finished = finishedStates.has(job?.state ?? "");
-    const checking = !finished && checkingAdmission(item, activity?.state);
+    const checking =
+      !finished &&
+      checkingAdmission(
+        item,
+        activity?.state,
+        !!item && active?.queueId === item.id,
+      );
     const queued =
       !finished &&
       (checking ||

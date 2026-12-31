@@ -84,6 +84,7 @@ export async function runExecution(argv, shared) {
     flushing = Promise.resolve(),
     attempted = false,
     nativeStarted = false,
+    deviceAdmitted = false,
     stopRequested = false,
     active = true;
   const directory = values["interaction-dir"];
@@ -983,6 +984,21 @@ export async function runExecution(argv, shared) {
         context.daemonId !== boot
       )
         throw new Error("callback_expired");
+      // Admission precedes native initialization. It only changes the
+      // displayed progress. Keep the startup handoff and ready handshake.
+      if (call.kind === "admitted") {
+        if (
+          prior ||
+          admissionCall !== "execute" ||
+          inventory.admissionNotice !== 1
+        )
+          throw new Error("callback_expired");
+        if (deviceAdmitted || state.state !== "starting") return null;
+        deviceAdmitted = true;
+        state.admittedAt = new Date().toISOString();
+        state.state = "running";
+        return persist().then(() => null);
+      }
       if (call.kind === "ready") {
         // The connection may have failed after the session was recorded but
         // before the device received the acknowledgement. Share that exact
@@ -1230,7 +1246,13 @@ export async function runExecution(argv, shared) {
     try {
       response = await peer.request(
         "execute",
-        startupKey ? { ...executionInput, startupKey } : executionInput,
+        {
+          ...executionInput,
+          ...(startupKey ? { startupKey } : {}),
+          ...(!prior && inventory.admissionNotice === 1
+            ? { notifyAdmission: true }
+            : {}),
+        },
         timeout,
       );
     } catch (error) {
@@ -1401,11 +1423,13 @@ export async function runExecution(argv, shared) {
         : error?.message;
     const busy =
       offline ||
-      (!nativeStarted &&
+      (!deviceAdmitted &&
+        !nativeStarted &&
         admissionCall &&
         admissionCall !== "connect" &&
         ["session_busy", "device_busy"].includes(code));
     const refused =
+      !deviceAdmitted &&
       !nativeStarted &&
       admissionCall &&
       [

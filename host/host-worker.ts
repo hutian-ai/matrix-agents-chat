@@ -638,9 +638,28 @@ function expired(item: Queued) {
   );
 }
 
-function ready(item: Queued, entries: Queued[], running: Operation[]) {
+type Capacity = {
+  checking: Set<string>;
+  available: Set<string>;
+  claim: (node: string) => void;
+};
+
+function capacityNode(item: Queued) {
+  return item.waitReason === "device_busy" ? item.context?.nodeId : undefined;
+}
+
+function ready(
+  item: Queued,
+  entries: Queued[],
+  running: Operation[],
+  capacity?: Capacity,
+) {
+  const node = capacityNode(item);
+  if (node && item.state === "queued" && capacity?.checking.has(node))
+    return false;
   return (
-    (item.retryAfter ?? 0) <= Date.now() &&
+    ((item.retryAfter ?? 0) <= Date.now() ||
+      (item.state === "queued" && !!node && capacity?.available.has(node))) &&
     (item.state === "queued" ||
       item.state === "dispatching" ||
       (item.state === "paused" &&
@@ -661,53 +680,53 @@ function ready(item: Queued, entries: Queued[], running: Operation[]) {
   );
 }
 
-// A capacity signal only shortens the next eligible retry. Never claim a
-// request from a notification: pump and the worker still check the live row,
-// predecessors, identity, cancellation and the original admission receipt.
-export function watchHostCapacity(pump: () => void) {
-  const waiting = new Set<string>();
-  function blocked(q: Queued) {
-    return (
-      q.state === "queued" &&
-      q.waitReason === "device_busy" &&
-      (q.retryAfter ?? 0) > Date.now()
-    );
+// A worker stays "dispatching" for the whole turn. Serialize only the
+// gap between selecting a busy retry and the device accepting or refusing it.
+// An abandoned worker cannot hold the node: it must still own its session.
+async function checkingSlots(entries: Queued[], running: Operation[]) {
+  const checking = new Set<string>();
+  const active = new Set(running.map((op) => op.queueId));
+  for (const item of entries) {
+    const node = capacityNode(item);
+    if (!node || item.state !== "dispatching" || !active.has(item.id)) continue;
+    const ticket = item.admission;
+    if (ticket && /^[a-f0-9]{64}$/.test(ticket.scope)) {
+      const activity = await readJson<{ runId: string; state: string }>(
+        resolve(root, ".local/agent-host", ticket.scope, "activity.json"),
+      ).catch(() => null);
+      if (activity?.runId === ticket.runId && activity.state === "running")
+        continue;
+    }
+    checking.add(node);
   }
-  async function wait(nodeId: string, id: string) {
+  return checking;
+}
+
+// Treat availability as one hint for a serialized pump, never as a grant.
+// Only the selected row may consume it under the ordinary queue lock.
+export function watchHostCapacity(pump: () => void) {
+  const waiting = new Map<string, { available: boolean }>();
+  async function wait(nodeId: string) {
     if (waiting.has(nodeId)) return;
-    waiting.add(nodeId);
+    const token = { available: false };
+    waiting.set(nodeId, token);
     try {
-      for (;;) {
+      while (waiting.get(nodeId) === token) {
         const hint = await readExecution({
           kind: "waitForExecutionSlot",
           nodeId,
         });
-        if (hint.available) break;
-        const row = await queueEntry(id + ".json");
-        if (!row || row.context?.nodeId !== nodeId || !blocked(row)) return;
+        if (waiting.get(nodeId) !== token) return;
+        if (hint.available) {
+          token.available = true;
+          pump();
+          return;
+        }
       }
-      const release = await lockQueue();
-      try {
-        const entries = await queueEntries();
-        const next = entries.find(
-          (q) => q.context?.nodeId === nodeId && blocked(q),
-        );
-        if (!next) return;
-        delete next.retryAfter;
-        await saveItem(next);
-      } finally {
-        await release();
-      }
-      pump();
     } catch {
-      // Old devices, disconnected peers, and missed events keep the durable retry.
-    } finally {
-      waiting.delete(nodeId);
+      // Old or disconnected devices keep the durable retry.
+      if (waiting.get(nodeId) === token) waiting.delete(nodeId);
     }
-  }
-  function observe(q: Queued | null) {
-    if (q?.context?.nodeId && /^[\da-f-]{36}$/i.test(q.id) && blocked(q))
-      void wait(q.context.nodeId, q.id);
   }
   void mkdir(queueDirectory, { recursive: true, mode: 0o700 })
     .then(() => {
@@ -717,19 +736,35 @@ export function watchHostCapacity(pump: () => void) {
         (_, name) => {
           if (name && /^[\da-f-]{36}\.json$/i.test(name))
             void queueEntry(name)
-              .then(observe)
+              .then((row) => {
+                if (row?.state === "queued" && capacityNode(row)) pump();
+              })
               .catch(() => {});
         },
       );
       watcher.on("error", () => watcher.close());
     })
     .catch(() => {});
-  return observe;
+  return async (pending: Queued[], running: Operation[]): Promise<Capacity> => {
+    const checking = await checkingSlots(pending, running);
+    const nodes = new Set<string>();
+    const available = new Set<string>();
+    for (const q of pending) {
+      const node = capacityNode(q);
+      if (node && q.state === "queued" && !checking.has(node)) nodes.add(node);
+    }
+    for (const [node, token] of waiting) {
+      if (token.available && nodes.has(node)) available.add(node);
+      if (token.available || !nodes.has(node)) waiting.delete(node);
+    }
+    for (const node of nodes) if (!available.has(node)) void wait(node);
+    return { checking, available, claim: (node) => waiting.delete(node) };
+  };
 }
 
 export async function pumpHostQueue(
   registered?: readonly AgentProfile[],
-  observe?: (q: Queued) => void,
+  observe?: ReturnType<typeof watchHostCapacity>,
 ) {
   // Older workers own an exclusive connection until their original run ends.
   if (await legacyHostRequest()) return;
@@ -739,9 +774,9 @@ export async function pumpHostQueue(
     queueEntries(),
     activeHostRequests(),
   ]);
-  if (observe) pending.forEach(observe);
+  const capacity = await observe?.(pending, running);
   const work = pending.some(
-    (item) => expired(item) || ready(item, pending, running),
+    (item) => expired(item) || ready(item, pending, running, capacity),
   );
   const inserting = pending.filter((item) => item.state === "inserting");
   if (!work && !inserting.length) return;
@@ -768,7 +803,7 @@ export async function pumpHostQueue(
         await saveItem(item);
         continue;
       }
-      if (!ready(item, entries, running)) continue;
+      if (!ready(item, entries, running, capacity)) continue;
       const agent = profiles.find(
         (a) =>
           a.id === item.agentId &&
@@ -848,6 +883,15 @@ export async function pumpHostQueue(
       }
       if (item.state === "paused") {
         item.state = "queued";
+        await saveItem(item);
+      }
+      // A scheduled retry can win a race with a pending notification.
+      // Invalidate the outstanding read before this worker can take a slot.
+      const node = capacityNode(item);
+      if (node) capacity?.claim(node);
+      if (item.retryAfter && item.retryAfter > Date.now()) {
+        // The worker rechecks the durable deadline and the queue revision.
+        delete item.retryAfter;
         await saveItem(item);
       }
       selected = {
