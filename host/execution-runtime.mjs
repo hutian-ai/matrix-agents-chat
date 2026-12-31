@@ -277,7 +277,7 @@ export async function runExecution(argv, shared) {
       signal:
         signal ??
         AbortSignal.timeout(
-          body.action === "call" && body.name === "call_model"
+          body.action === "call" && body.name === "delegate_task"
             ? 240_000
             : 60_000,
         ),
