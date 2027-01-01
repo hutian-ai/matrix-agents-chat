@@ -559,7 +559,8 @@ export async function runExecution(argv, shared) {
         input.config.nativeMemory !== "disabled" ||
         input.previousRunId !== prior ||
         !input.resumeSessionId ||
-        (input.tools && !values["caller-tools"]))
+        ((input.tools || reservedWorkspaceModel(input.model)) &&
+          !values["caller-tools"]))
     )
       throw new Error("session_identity_unconfirmed");
     if (values["caller-tools"]) {
@@ -636,15 +637,40 @@ export async function runExecution(argv, shared) {
           );
           if (
             original?.runId !== state.runId ||
+            original.provider !== input.provider ||
+            original.model !== input.model ||
             !original.tools ||
             JSON.stringify(original.tools.definitions) !==
               JSON.stringify(catalog.definitions)
           )
             throw new Error("caller_grant_changed");
+          // The checkpoint identifies the existing native turn. Only an
+          // unchanged primary from the live grant can serve its continuation.
+          // Never restore child routes, even on a busy admission retry.
+          if (input.provider === "codex") {
+            const primary = catalog.codexRouting?.primary;
+            const saved = original.codexRouting?.primary;
+            const model = isWorkspaceDshModel(input.provider, input.model)
+              ? input.model
+              : undefined;
+            if (
+              saved?.id !== model ||
+              primary?.id !== model ||
+              saved?.nativeResponses !== primary?.nativeResponses
+            )
+              throw new Error("caller_grant_changed");
+            // Names are presentation only. Retain the original metadata in
+            // the receipt so a rename does not invalidate an admission retry.
+            catalog.codexRouting = model
+              ? { primary: saved, subagents: [] }
+              : undefined;
+          }
           // The API issues a scoped catalog. Never replay a mutation from a
           // new native call ID or carry an old approval into a recovered turn.
           catalog.definitions = catalog.definitions.filter(
-            (tool) => tool.annotations?.readOnlyHint === true,
+            (tool) =>
+              tool.annotations?.readOnlyHint === true &&
+              tool.annotations.idempotentHint !== false,
           );
         }
         if (
@@ -654,7 +680,7 @@ export async function runExecution(argv, shared) {
         )
           throw new Error("caller_grant_changed");
         // Take routing only from the authenticated application, never from tool arguments.
-        if (input.provider === "codex" && !prior) {
+        if (input.provider === "codex") {
           if (
             waiting &&
             JSON.stringify(input.codexRouting) !==
@@ -762,7 +788,9 @@ export async function runExecution(argv, shared) {
           !target ||
           !callerBridge ||
           admissionCall !== "execute" ||
-          prior ||
+          (prior &&
+            (input.codexRouting?.primary?.id !== target ||
+              call.payload.subagent === true)) ||
           (!subagent && target !== workspaceDshModel) ||
           call.payload.body?.model !== target
         )

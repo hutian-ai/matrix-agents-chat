@@ -6,6 +6,7 @@ import {
   cp,
   mkdtemp,
   mkdir,
+  readdir,
   readFile,
   rm,
   symlink,
@@ -29,6 +30,12 @@ async function fixture(t) {
   t.after(() => rm(root, { recursive: true, force: true }));
   const host = join(root, "host");
   await mkdir(host);
+  const source = new URL("../host/", import.meta.url);
+  // The capacity watcher imports the shared execution runtime. Keep its
+  // modules local too, alongside the isolated agent and executor below.
+  const modules = (await readdir(source)).filter((name) =>
+    name.endsWith(".mjs"),
+  );
   await Promise.all([
     symlink(
       fileURLToPath(new URL("../node_modules", import.meta.url)),
@@ -41,13 +48,8 @@ async function fixture(t) {
     cp(new URL("../src", import.meta.url), join(root, "src"), {
       recursive: true,
     }),
-    copyFile(
-      new URL("../host/host-worker.ts", import.meta.url),
-      join(host, "host-worker.ts"),
-    ),
-    copyFile(
-      new URL("../host/matrix-traffic.ts", import.meta.url),
-      join(host, "matrix-traffic.ts"),
+    ...["host-worker.ts", "matrix-traffic.ts", ...modules].map((name) =>
+      copyFile(new URL(name, source), join(host, name)),
     ),
     copyFile(
       new URL("./fixtures/queue-agents.mjs", import.meta.url),

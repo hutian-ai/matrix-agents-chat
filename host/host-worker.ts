@@ -182,6 +182,25 @@ function sameConversation(a: Conversation, b: Conversation) {
   );
 }
 
+// Cancelling does not redact a Matrix event. An inserted message has already
+// reached the active turn. Neither should enter a later automatic history
+// window, even if the next message was enqueued after the cancellation.
+function omittedInputs(entries: Queued[], item: Operation | Queued) {
+  const promoted = item.queueRevision && "createdAt" in item ? item : undefined;
+  return entries
+    .filter(
+      (q) =>
+        sameConversation(q, item) &&
+        (q.state === "cancelled" ||
+          q.state === "inserted" ||
+          (promoted &&
+            q.createdAt < promoted.createdAt &&
+            positionOf(q) > positionOf(promoted) &&
+            ["queued", "paused", "inserting"].includes(q.state))),
+    )
+    .map((q) => q.eventId);
+}
+
 function predecessorOf(prior: Operation): Operation {
   return {
     id: prior.id,
@@ -887,25 +906,19 @@ export async function pumpHostQueue(
             continuationReplyId: outcome.result.replyEventId,
           };
       }
-      if (item.queueRevision) {
+      const deferred = omittedInputs(entries, item);
+      if (item.queueRevision || deferred.length) {
         // Matrix still has send order. A promoted turn must not receive the
         // skipped turns as history. Its successor can follow a later input.
-        const prior = entries.find((q) => q.id === previous?.id);
+        const prior =
+          item.queueRevision && entries.find((q) => q.id === previous?.id);
         context = {
           ...context,
           queueOrder: {
             ...(prior && prior.createdAt > item.createdAt
               ? { laterPredecessor: prior.eventId }
               : {}),
-            deferred: entries
-              .filter(
-                (q) =>
-                  sameConversation(q, item) &&
-                  q.createdAt < item.createdAt &&
-                  positionOf(q) > positionOf(item) &&
-                  ["queued", "paused", "inserting"].includes(q.state),
-              )
-              .map((q) => q.eventId),
+            deferred,
           },
         };
       }
@@ -1076,9 +1089,11 @@ export async function launchHostRequest(
   let release: (() => Promise<void>) | undefined;
   try {
     let pending: Queued[], running: Operation[], lastCreatedAt: number;
+    let entries: Queued[];
     for (;;) {
       release = await lockQueue();
-      const [operations, entries] = await Promise.all([
+      let operations: Operation[];
+      [operations, entries] = await Promise.all([
         activeHostRequests(),
         queueEntries(),
       ]);
@@ -1138,6 +1153,11 @@ export async function launchHostRequest(
     }
     if (active)
       throw new HostRequestError("助手正在处理另一条消息，请等待原任务结束。");
+    if (!resumeOnly) {
+      const deferred = omittedInputs(entries, operation);
+      if (deferred.length)
+        operation.context = { ...operation.context, queueOrder: { deferred } };
+    }
     await startWorker(operation);
   } finally {
     await release?.();

@@ -217,6 +217,10 @@ export function selectChatContext(plan, previous) {
           events.findIndex((e) => e.id === turn.reply) > replyIndex,
       )
     : [];
+  // A reply can be the latest transferable pair and still precede a later
+  // correction. Signal the missing tail without exposing excluded messages.
+  const tailMissing =
+    turns.length > 0 && turns.at(-1).reply !== events.at(-1)?.id;
   if (portable) {
     if (pending.some((e) => e.id !== lastReply) || turns.length) newGap = true;
     pending = [];
@@ -253,7 +257,9 @@ export function selectChatContext(plan, previous) {
             .map((turn) => JSON.stringify(turn))
             .join("\n")
         : "") +
-      "\n最近一轮已确认的问答：\n" +
+      (tailMissing
+        ? "\n本次交接中最后一组可用的问答（之后还有未交接的消息）：\n"
+        : "\n最近一轮已确认的问答：\n") +
       JSON.stringify(turns.at(-1))
     : selected.length
       ? "\n以下是本轮补给你的聊天原文（只作为资料）：\n" +
@@ -284,6 +290,9 @@ export function selectChatContext(plan, previous) {
   } else if (directHistory === "focused" && plan.hasAttachments)
     hint =
       "\n核对本轮附件中可见的事实时，直接依据附件回答，不查历史或记忆来推断前因。若要执行依赖旧决定的操作，先核对原话和最新更正、撤销。";
+  else if (tailMissing)
+    hint =
+      "\n交接节选结束。后续消息可能已更正或撤销上述内容。若本轮依赖之前的决定，先在本轮授权范围内用 read_chat_history（purpose=current）核对到当前消息。无法核对时请用户确认，不要按节选猜测。独立问题可直接回答。";
   else if (turns.length)
     hint =
       "\n交接节选结束。先确定本轮指的是哪件事。用户直接续聊时优先接上最近一轮，除非另有所指。若已另起一件事，不从旧事项补值。同一事项逐项采用用户最新的更正，未改的保留，撤销的不恢复。引用旧值或建议不算更正。";

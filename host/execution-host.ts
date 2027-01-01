@@ -176,10 +176,26 @@ const executionStates = new Set([
 ]);
 function executionReason(response: {
   state?: string;
+  attemptId?: string;
+  submission?: string;
   result?: { error?: unknown };
   error?: unknown;
 }) {
   const error = response.result?.error ?? response.error;
+  if (
+    response.attemptId &&
+    response.state === "failed" &&
+    response.submission === "not_submitted"
+  )
+    return (
+      (typeof error === "string" &&
+      (error.startsWith("caller_grant_") ||
+        error === "session_identity_unconfirmed" ||
+        error === "model_unavailable")
+        ? "设备重启后无法确认原会话、模型或工具授权，未自动续做。"
+        : "设备重启后续做未能启动。") +
+      "已保留中断前的回执，请先核对原任务的执行结果。"
+    );
   // A device can return the native writer conflict as a terminal
   // failure. Explain the receipt without exposing its text or changing admission.
   if (response.state === "failed") {
@@ -834,8 +850,11 @@ export async function inspectHostRequest(
         ) {
           state = observation.state;
           error = executionReason(observation);
+          // A refused continuation cannot undo the original admission.
           notSubmitted =
-            state === "failed" && observation.submission === "not_submitted";
+            !observation.attemptId &&
+            state === "failed" &&
+            observation.submission === "not_submitted";
           if (
             state === "queued" &&
             !(await exists(resolve(directory, "waiting-admission.json")))
