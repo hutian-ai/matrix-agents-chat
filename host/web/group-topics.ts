@@ -163,12 +163,40 @@ export function groupTopics(
         pending.add(rootId);
     }
 
+    // A coalesced directory change may end with an unrelated newer message.
+    // Only consider events already classified as unread in their own scope.
+    // Timestamps select among those hits, including parallel relation pages.
+    type UnreadEvent = { eventId: string; timestamp: number };
+    let lastUnreadMessage: UnreadEvent | undefined;
+    let lastUnreadMention: UnreadEvent | undefined;
+    function considerUnread(event: IRoomEvent) {
+      if (
+        !lastUnreadMessage ||
+        event.origin_server_ts > lastUnreadMessage.timestamp
+      )
+        lastUnreadMessage = {
+          eventId: event.event_id,
+          timestamp: event.origin_server_ts,
+        };
+      const ids = event.content["m.mentions"]?.user_ids;
+      if (!Array.isArray(ids) || !ids.includes(user)) return;
+      if (
+        !lastUnreadMention ||
+        event.origin_server_ts > lastUnreadMention.timestamp
+      )
+        lastUnreadMention = {
+          eventId: event.event_id,
+          timestamp: event.origin_server_ts,
+        };
+    }
+
     function countReply(root: string, event: IRoomEvent) {
       const topic = topics.get(root);
       if (!topic || !pending.has(root)) return;
       if (event.sender === user || reads?.topics?.[root] === event.event_id) {
         pending.delete(root);
       } else if (textEvent(event)) {
+        considerUnread(event);
         topic.firstUnreadId = event.event_id;
         topic.unread++;
         if (topic.unread >= topic.replyCount) pending.delete(root);
@@ -220,12 +248,13 @@ export function groupTopics(
         } else {
           pending.delete(id);
           if (reads?.main === id) mainOpen = false;
-          if (
-            mainOpen &&
-            visible &&
-            (event.sender === user || ++mainUnread >= 100)
-          )
-            mainOpen = false;
+          if (mainOpen && visible) {
+            if (event.sender === user) mainOpen = false;
+            else {
+              considerUnread(event);
+              if (++mainUnread >= 100) mainOpen = false;
+            }
+          }
         }
         if (!mainOpen && !pending.size && mainEventId) break scan;
       }
@@ -263,6 +292,8 @@ export function groupTopics(
       mainUnread,
       topicUnread,
       unread: mainUnread + topicUnread,
+      lastUnreadMessage,
+      lastUnreadMention,
     };
   }
 

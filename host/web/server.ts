@@ -3,6 +3,7 @@ import { matrixTraffic } from "../matrix-traffic.js";
 import { readContextPage } from "../../src/context-history.js";
 import { roomDirectory, type DirectoryRoom } from "./room-directory.js";
 import { groupTopics, previewText, supportsTopics } from "./group-topics.js";
+import { groupProfiles } from "./group-profile.js";
 import { chatChanges } from "./chat-changes.js";
 import { searchRoom } from "./room-search.js";
 import {
@@ -675,9 +676,24 @@ async function main() {
         ? discussions
             .read(room)
             .then(
-              ({ message, unread, mainUnread, topicUnread, mainEventId }) => ({
+              ({
                 message,
-                counts: { unread, mainUnread, topicUnread, mainEventId },
+                unread,
+                mainUnread,
+                topicUnread,
+                mainEventId,
+                lastUnreadMessage,
+                lastUnreadMention,
+              }) => ({
+                message,
+                counts: {
+                  unread,
+                  mainUnread,
+                  topicUnread,
+                  mainEventId,
+                  ...(lastUnreadMessage ? { lastUnreadMessage } : {}),
+                  ...(lastUnreadMention ? { lastUnreadMention } : {}),
+                },
               }),
             )
         : readChatPreview(room.id).then(({ message, unread }) => ({
@@ -688,15 +704,26 @@ async function main() {
         preview,
         joined,
       ]);
-      if (!message) return null;
+      const selfId = human.getSafeUserId();
+      const group = supportsTopics(room);
+      if ((!message && !group) || !Object.hasOwn(membership.joined, selfId))
+        return null;
+      const mentions = message?.content["m.mentions"]?.user_ids;
       return {
         ...counts,
-        text: previewText(message.content.body),
-        timestamp: message.origin_server_ts,
-        eventId: message.event_id,
-        senderId: message.sender,
+        text: message ? previewText(message.content.body) : "",
+        timestamp: message?.origin_server_ts ?? 0,
+        ...(message
+          ? { eventId: message.event_id, senderId: message.sender }
+          : {}),
+        ...(group && message?.sender
+          ? { sentByMe: message.sender === selfId }
+          : {}),
+        ...(group && Array.isArray(mentions)
+          ? { mentionedMe: mentions.includes(selfId) }
+          : {}),
         peers: Object.entries(membership.joined)
-          .filter(([id]) => id !== human.getSafeUserId())
+          .filter(([id]) => id !== selfId)
           .map(([id, member]) => ({ id, name: member.display_name ?? id })),
       };
     },
@@ -902,10 +929,15 @@ async function main() {
       {
         text: string;
         timestamp: number;
-        sender: string;
+        sender?: string;
         peers: string[];
+        peerIds: string[];
+        sentByMe?: boolean;
+        mentionedMe?: boolean;
+        lastUnreadMessage?: { eventId: string; timestamp: number };
+        lastUnreadMention?: { eventId: string; timestamp: number };
         unread?: number;
-        eventId: string;
+        eventId?: string;
         attention?: "working" | "approval";
       }
     > = {};
@@ -942,10 +974,15 @@ async function main() {
             }
             previews[roomId] = {
               ...summary,
-              sender:
-                senderId === human.getSafeUserId()
-                  ? "你"
-                  : (byUserId.get(senderId)?.name ?? senderId),
+              ...(senderId
+                ? {
+                    sender:
+                      senderId === human.getSafeUserId()
+                        ? "你"
+                        : (byUserId.get(senderId)?.name ?? senderId),
+                  }
+                : {}),
+              peerIds: peers.map(({ id }) => id),
               peers: peers.map(
                 ({ id, name }) => byUserId.get(id)?.name ?? name,
               ),
@@ -1132,6 +1169,25 @@ async function main() {
         ...(parentRoomId ? { parentRoomId } : {}),
       },
     };
+  });
+
+  const profiles = groupProfiles(human);
+  async function profileRoom(id: unknown) {
+    const room = await syncedRoom(id, "room");
+    if (!supportsTopics(room)) reject(400, "请选择普通群聊。");
+    return room.id;
+  }
+  app.get("/api/rooms/group-profile", async (event) => {
+    const id = await profileRoom(
+      new URL(event.req.url).searchParams.get("roomId"),
+    );
+    return profiles.read(id).catch(roomAccessError);
+  });
+  app.post("/api/rooms/group-profile", async (event) => {
+    const body = await readBody<Record<string, unknown>>(event);
+    if (!body) reject(400, "请填写群资料。");
+    const id = await profileRoom(body.roomId);
+    return profiles.update(id, body).catch(roomAccessError);
   });
 
   app.post("/api/members", async (event) => {
