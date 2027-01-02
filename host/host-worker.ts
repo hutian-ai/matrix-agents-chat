@@ -272,6 +272,7 @@ export function movableQueue(entries: Queued[], item: Queued) {
         !q.waitReason &&
         !q.resumeOnly &&
         q.context?.interactive &&
+        !q.context.sessionCommand &&
         !q.context.deliveryKeyHash &&
         q.userId === item.userId &&
         q.deviceId === item.deviceId &&
@@ -291,6 +292,7 @@ export function revisionOf(q: Queued) {
     !q.resumeOnly &&
     !q.voiceCall &&
     q.context?.interactive &&
+    !q.context.sessionCommand &&
     !q.context.deliveryKeyHash &&
     q.threadRootId !== undefined
   )
@@ -595,9 +597,12 @@ export async function insertQueuedRequest(
       item.revisedText ||
       item.resumeOnly ||
       !item.context?.interactive ||
+      item.context.sessionCommand ||
       item.context.deliveryKeyHash ||
       !active ||
       !sameConversation(active, item) ||
+      active.context?.sessionCommand ||
+      active.context?.sessionGoal !== item.context.sessionGoal ||
       !input.insertionScope ||
       item.context.sessionScopeVersion !== input.insertionScope ||
       active.context?.sessionScopeVersion !== input.insertionScope ||

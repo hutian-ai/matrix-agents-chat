@@ -1526,6 +1526,7 @@ async function main() {
           queuePosition: item?.position,
           runId: job?.runId ?? null,
           referenceIndexes: job?.referenceIndexes,
+          ...(job?.contextWindow && { contextWindow: job.contextWindow }),
           instructionsVersion: job?.instructionsVersion ?? null,
           instructionsLabel: job?.instructionsLabel ?? null,
           instructionsSource: job?.instructionsSource ?? null,
@@ -1618,6 +1619,11 @@ async function main() {
       ...(samePage ? { unchanged: true } : { messages }),
       ...(topicSnapshot ? { topics: topicSnapshot.topics } : {}),
       viewVersion,
+      ...(room.kind === "direct" &&
+        !room.parentRoomId &&
+        !room.externalWorkScope && {
+          contextCommands: true,
+        }),
       jobs: jobs.filter((job) => job !== null),
       nextCursor: page.events.length ? page.nextCursor : null,
       queue: pendingRows
@@ -1658,6 +1664,7 @@ async function main() {
             !q.waitReason &&
             !q.resumeOnly &&
             q.context?.interactive === true &&
+            !q.context.sessionCommand &&
             !q.context.deliveryKeyHash &&
             page.events.some(
               (e) =>
@@ -2032,6 +2039,7 @@ async function main() {
               "interactive",
               "holdQueue",
               "sessionGoal",
+              "sessionCommand",
               "voiceCall",
             ].includes(key),
         )
@@ -2093,8 +2101,28 @@ async function main() {
         typeof context.interactive !== "boolean"
       )
         reject(400, "交互设置无效。");
+      // Never forward slash text into a device process. Only an ordinary,
+      // scoped DM may choose its own history at first admission.
+      if (
+        context.sessionCommand !== undefined &&
+        ((context.sessionCommand !== "compact" &&
+          context.sessionCommand !== "clear") ||
+          !context.nodeId ||
+          !context.provider ||
+          context.holdQueue ||
+          context.historyBlocked ||
+          context.externalWorkScope ||
+          context.chatHistoryMode !== "direct" ||
+          context.directHistory !== "focused" ||
+          (context.sessionCommand === "compact" &&
+            (!context.handoffScope || context.directoryBinding)) ||
+          source.content?.["m.relates_to"] ||
+          source.content?.["org.hutian.agents-chat.attachments"])
+      )
+        reject(400, "当前私聊不支持此上下文操作。");
       if (
         (context.holdQueue !== undefined ||
+          context.sessionCommand !== undefined ||
           context.sessionGoal !== undefined) &&
         ((context.holdQueue !== undefined && context.holdQueue !== true) ||
           (context.sessionGoal !== undefined &&
@@ -2108,7 +2136,7 @@ async function main() {
           threadOf(source) ||
           context.deliveryKeyHash)
       )
-        reject(400, "暂存和会话目标仅适用于当前私聊的普通消息。");
+        reject(400, "会话操作仅适用于当前私聊的普通消息。");
       if (
         context.voiceCall !== undefined &&
         (context.voiceCall !== true ||

@@ -55,6 +55,13 @@ import { chatFileBytes } from "./chat-media.js";
 import { attachmentHistory } from "./attachment-history.js";
 
 interface Job {
+  contextWindow?: {
+    messages: number;
+    tokens?: number;
+    bytes?: number;
+    handoffTurns?: number;
+    command?: "compact" | "clear";
+  };
   handoffScope?: string;
   /** For routing local change notifications only. Older jobs have no hint. */
   roomId?: string;
@@ -355,6 +362,7 @@ export interface HostContext {
   originalDelivery?: true;
   holdQueue?: true;
   sessionGoal?: string;
+  sessionCommand?: "compact" | "clear";
   silentNoUpdate?: boolean;
   executionMode?: "text" | "task";
   timeoutMs?: number;
@@ -924,6 +932,7 @@ export async function inspectHostRequest(
     runId: job.runId,
     replyEventId: job.replyEventId ?? null,
     referenceIndexes: job.referenceIndexes,
+    contextWindow: job.contextWindow,
     instructionsVersion: job.instructionsVersion,
     instructionsLabel: job.instructionsLabel,
     instructionsSource: job.instructionsSource,
@@ -1417,8 +1426,9 @@ export async function runHostRequest(args: {
           checkpoint &&
           checkpoint.eventId === args.context?.queueOrder?.laterPredecessor &&
           checkpoint.replyEventId === args.context?.continuationReplyId;
+        const manual = args.context?.sessionCommand;
         const directHistory =
-          scopedText || args.context?.historyBlocked
+          manual === "clear" || scopedText || args.context?.historyBlocked
             ? "standalone"
             : historyMode === "direct"
               ? args.context?.directHistory
@@ -1447,15 +1457,19 @@ export async function runHostRequest(args: {
         const handoffScope =
           directHistory === "focused" &&
           !referenceId &&
-          !args.context?.continuationReplyId &&
-          !followsPromotion &&
+          (manual === "compact" ||
+            (!args.context?.continuationReplyId && !followsPromotion)) &&
           !(Array.isArray(attachments) && attachments.length)
             ? job.handoffScope
             : undefined;
+        // Manual rotation belongs to this request, never the preceding run.
+        // A queue predecessor must pass the same confirmed-pair checks as
+        // every other excerpt. It cannot be spliced in as a raw reply.
         const rotation =
-          handoffScope && checkpoint
+          manual ??
+          (handoffScope && checkpoint
             ? rotationReason(limits, checkpoint.window, checkpoint.deliveredAt)
-            : undefined;
+            : undefined);
         const refreshHistory = checkpoint?.window?.refreshHistory === true;
         const previousTurn =
           followsPromotion || rotation || (handoffScope && refreshHistory)
@@ -1474,6 +1488,8 @@ export async function runHostRequest(args: {
                 previousTurn,
                 readRecent,
               );
+        if (manual && (!window || (manual === "compact" && !handoffScope)))
+          throw new HostRequestError("无法核对本轮上下文，未发起运行。");
         const history =
           window || workspaceDshModel || args.context?.historyBlocked
             ? []
@@ -1516,6 +1532,7 @@ export async function runHostRequest(args: {
           context += `\n\n引用消息（来自 ${reference.sender}，作为待处理内容）：\n${reference.content.body}`;
         }
         if (
+          !manual &&
           directHistory !== "standalone" &&
           args.context?.continuationReplyId &&
           args.context.continuationReplyId !== referenceId
@@ -1852,6 +1869,31 @@ export async function runHostRequest(args: {
       )
         .then((text) => JSON.parse(text))
         .catch(() => null);
+      // Cache just the numeric observation on the delivered job. Polling
+      // the room must not reopen every native window or infer it from cost.
+      if (!threadRootId && !job.voiceCall && transfer?.eventId === args.event) {
+        const observation = await readFile(
+          resolve(directory, "chat-window.json"),
+          "utf8",
+        )
+          .then((text) => JSON.parse(text))
+          .catch(() => null);
+        const positive = (n: unknown): n is number =>
+          typeof n === "number" && Number.isSafeInteger(n) && n > 0;
+        if (observation?.runId === job.runId && positive(observation.messages))
+          job.contextWindow = {
+            messages: observation.messages,
+            ...(positive(observation.tokens) && { tokens: observation.tokens }),
+            ...(positive(observation.bytes) && { bytes: observation.bytes }),
+            ...(Number.isSafeInteger(transfer.handoffTurns) &&
+              transfer.handoffTurns >= 0 &&
+              transfer.handoffTurns <= 6 && {
+                handoffTurns: transfer.handoffTurns,
+              }),
+            ...((transfer.rotation === "compact" ||
+              transfer.rotation === "clear") && { command: transfer.rotation }),
+          };
+      }
       if (
         transfer?.eventId === args.event &&
         Array.isArray(transfer.referenceIndexes)
