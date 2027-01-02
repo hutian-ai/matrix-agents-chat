@@ -18,7 +18,11 @@ import type { DirectoryRoom } from "./room-directory.js";
 export const groupReadType = "org.hutian.agents-chat.discussion_reads";
 
 export function supportsTopics(room: DirectoryRoom) {
-  return room.kind === "group" && !room.parentRoomId;
+  return (
+    (room.kind === "group" || room.kind === "direct") &&
+    !room.parentRoomId &&
+    !room.externalWorkScope
+  );
 }
 
 export function previewText(text: string) {
@@ -89,7 +93,7 @@ async function roots(client: MatrixClient, roomId: string) {
   return all;
 }
 
-export function groupTopics(
+export function roomTopics(
   client: MatrixClient,
   agent: (id: string) => { id: string; name: string } | undefined,
 ) {

@@ -2,7 +2,7 @@ import { driverFeature } from "@hutian-device/protocol/workspace-model";
 import { matrixTraffic } from "../matrix-traffic.js";
 import { readContextPage } from "../../src/context-history.js";
 import { roomDirectory, type DirectoryRoom } from "./room-directory.js";
-import { groupTopics, previewText, supportsTopics } from "./group-topics.js";
+import { roomTopics, previewText, supportsTopics } from "./group-topics.js";
 import { groupProfiles } from "./group-profile.js";
 import { chatChanges } from "./chat-changes.js";
 import { searchRoom } from "./room-search.js";
@@ -668,7 +668,7 @@ async function main() {
     };
   });
 
-  const discussions = groupTopics(human, (id) => byUserId.get(id));
+  const discussions = roomTopics(human, (id) => byUserId.get(id));
   const directoryIndex = roomDirectory(
     human,
     async (room, joined) => {
@@ -705,7 +705,7 @@ async function main() {
         joined,
       ]);
       const selfId = human.getSafeUserId();
-      const group = supportsTopics(room);
+      const group = room.kind === "group" && !room.parentRoomId;
       if ((!message && !group) || !Object.hasOwn(membership.joined, selfId))
         return null;
       const mentions = message?.content["m.mentions"]?.user_ids;
@@ -1174,7 +1174,8 @@ async function main() {
   const profiles = groupProfiles(human);
   async function profileRoom(id: unknown) {
     const room = await syncedRoom(id, "room");
-    if (!supportsTopics(room)) reject(400, "请选择普通群聊。");
+    if (room.kind !== "group" || room.parentRoomId)
+      reject(400, "请选择普通群聊。");
     return room.id;
   }
   app.get("/api/rooms/group-profile", async (event) => {
@@ -1314,7 +1315,7 @@ async function main() {
     const pageRead = at
       ? undefined
       : directoryIndex.timeline(room, thread, cursor);
-    const [page, membership, group] = await Promise.all([
+    const [page, membership, topicSnapshot] = await Promise.all([
       pageRead ?? readAnchor(at!),
       directoryIndex.membership(room),
       !at && !cursor && !thread && supportsTopics(room)
@@ -1609,7 +1610,7 @@ async function main() {
       members,
       agents: roomAgents,
       ...(samePage ? { unchanged: true } : { messages }),
-      ...(group ? { topics: group.topics } : {}),
+      ...(topicSnapshot ? { topics: topicSnapshot.topics } : {}),
       viewVersion,
       jobs: jobs.filter((job) => job !== null),
       nextCursor: page.events.length ? page.nextCursor : null,
