@@ -1,3 +1,4 @@
+import type { ChatFile } from "./chat-files.js";
 import { matrixTraffic } from "./matrix-traffic.js";
 import { localRoot as root } from "../src/local-root.mjs";
 import { fork } from "node:child_process";
@@ -75,6 +76,11 @@ interface Queued extends Operation {
     startedAt: number;
     status: "pending" | "unknown" | "rejected" | "accepted";
   };
+  revisedText?: string;
+  revisedAttachments?: ChatFile[];
+  // A disconnected editor must not let the unedited turn silently run.
+  editLock?: { id: string; expires: number };
+  manualPause?: boolean;
   createdAt: number;
   position?: number;
   predecessor?: Operation | undefined;
@@ -88,6 +94,8 @@ interface Queued extends Operation {
 const queueDirectory = resolve(directory, "queue");
 const reorderFile = resolve(directory, "queue-reorder.json");
 type QueuePosition = {
+  text?: string;
+  merged?: boolean;
   id: string;
   position: number;
   queueRevision: string;
@@ -117,10 +125,35 @@ const saveItem = (item: Queued) =>
   );
 
 async function applyPositions(positions: QueuePosition[]) {
-  for (const { id, position, predecessor, queueRevision } of positions) {
+  for (const {
+    id,
+    position,
+    predecessor,
+    queueRevision,
+    text,
+    merged,
+  } of positions) {
     const item = await readJson<Queued>(resolve(queueDirectory, id + ".json"));
-    if (!item || item.id !== id || item.state !== "queued")
+    if (
+      merged &&
+      item?.state === "cancelled" &&
+      item.queueRevision === queueRevision
+    )
+      continue;
+    if (
+      !item ||
+      item.id !== id ||
+      (item.state !== "queued" &&
+        !(item.state === "paused" && item.manualPause))
+    )
       throw new HostRequestError("队列顺序未确认，请核对原消息。");
+    if (merged) {
+      item.state = "cancelled";
+      delete item.context;
+      delete item.revisedText;
+      delete item.revisedAttachments;
+    }
+    if (text) item.revisedText = text;
     await saveItem({ ...item, position, predecessor, queueRevision });
   }
   await rm(reorderFile);
@@ -191,8 +224,11 @@ function omittedInputs(entries: Queued[], item: Operation | Queued) {
     .filter(
       (q) =>
         sameConversation(q, item) &&
-        (q.state === "cancelled" ||
+        ((!!q.revisedText && q.eventId !== item.eventId) ||
+          q.state === "cancelled" ||
           q.state === "inserted" ||
+          q.manualPause ||
+          q.editLock ||
           (promoted &&
             q.createdAt < promoted.createdAt &&
             positionOf(q) > positionOf(promoted) &&
@@ -232,6 +268,7 @@ export function movableQueue(entries: Queued[], item: Queued) {
     rows.every(
       (q) =>
         q.state === "queued" &&
+        !q.editLock &&
         !q.waitReason &&
         !q.resumeOnly &&
         q.context?.interactive &&
@@ -244,6 +281,202 @@ export function movableQueue(entries: Queued[], item: Queued) {
     : [];
 }
 
+// Editing is a queue override. The original Matrix event and admission receipt
+// remain immutable. A version and both neighbor identities fence stale windows.
+export function revisionOf(q: Queued) {
+  if (
+    (q.state === "queued" || (q.state === "paused" && q.manualPause)) &&
+    !q.waitReason &&
+    !q.admission &&
+    !q.resumeOnly &&
+    !q.voiceCall &&
+    q.context?.interactive &&
+    !q.context.deliveryKeyHash &&
+    q.threadRootId !== undefined
+  )
+    return q.queueRevision ?? q.id;
+}
+export async function reviseQueuedRequest(
+  agent: AgentProfile,
+  input: {
+    id: string;
+    roomId: string;
+    eventId: string;
+    threadRootId: string | null;
+    version: unknown;
+    kind: "beginEdit" | "endEdit" | "edit" | "pause" | "up" | "down" | "merge";
+    editId?: unknown;
+    files?: ChatFile[];
+    keepAttachmentIds?: string[] | undefined;
+    uploads?: ChatFile[];
+    earlier?: { id: string; eventId: string; version: string; text: string }[];
+
+    text: unknown;
+    original: string | null;
+    otherId: unknown;
+    otherEvent: unknown;
+    otherVersion: unknown;
+    otherText: string | null;
+  },
+) {
+  const release = await lockQueue();
+  try {
+    const entries = await queueEntries();
+    const item = entries.find((q) => q.id === input.id);
+    const stale = () =>
+      new HostRequestError("消息已改变或已开始执行，请刷新。");
+    if (
+      !item ||
+      !sameRequest(item, agent.id, input.roomId, input.eventId) ||
+      item.threadRootId !== input.threadRootId ||
+      item.userId !== agent.client.getSafeUserId() ||
+      item.deviceId !== agent.client.getDeviceId() ||
+      !input.version ||
+      revisionOf(item) !== input.version
+    )
+      throw stale();
+    const queueRevision = randomUUID();
+    if (item.editLock && item.editLock.expires <= Date.now()) {
+      await expireEdit(item);
+      throw stale();
+    }
+    if (
+      input.kind === "beginEdit" ||
+      input.kind === "endEdit" ||
+      input.kind === "edit"
+    ) {
+      if (
+        typeof input.editId !== "string" ||
+        !/^[0-9a-f-]{36}$/i.test(input.editId)
+      )
+        throw stale();
+      if (input.kind === "beginEdit") {
+        if (
+          !input.original ||
+          (item.editLock && item.editLock.id !== input.editId)
+        )
+          throw stale();
+        item.editLock = { id: input.editId, expires: Date.now() + 90_000 };
+        await saveItem(item);
+        return;
+      }
+      if (item.editLock?.id !== input.editId) throw stale();
+      if (input.kind === "edit") {
+        if (
+          !input.original ||
+          typeof input.text !== "string" ||
+          !input.text.trim() ||
+          input.text.length > 16000
+        )
+          throw stale();
+        const current = item.revisedAttachments ?? input.files ?? [];
+        const keep = input.keepAttachmentIds ?? current.map((f) => f.id);
+        const remaining = keep.map((id) => {
+          const file = current.find((f) => f.id === id);
+          if (!file) throw stale();
+          return file;
+        });
+        const files = [...remaining, ...(input.uploads ?? [])];
+        if (
+          files.length > 20 ||
+          new Set(files.map((f) => f.id)).size !== files.length
+        )
+          throw stale();
+        item.revisedText = input.text.trim();
+        item.revisedAttachments = files;
+      }
+      delete item.editLock;
+      await saveItem({ ...item, queueRevision });
+      return;
+    }
+    if (item.editLock || item.manualPause) throw stale();
+    if (input.kind === "pause") {
+      await saveItem({
+        ...item,
+        state: "paused",
+        manualPause: true,
+        queueRevision,
+      });
+      return;
+    }
+    const rows = movableQueue(entries, item);
+    const i = rows.indexOf(item);
+    const j = i + (input.kind === "down" ? 1 : -1);
+    const other = rows[j];
+    if (
+      i < 0 ||
+      !other ||
+      other.id !== input.otherId ||
+      other.eventId !== input.otherEvent ||
+      !input.otherVersion ||
+      revisionOf(other) !== input.otherVersion
+    )
+      throw stale();
+    let positions: QueuePosition[];
+    if (input.kind === "merge") {
+      if (
+        !input.original ||
+        !input.otherText ||
+        !item.context?.sessionScopeVersion ||
+        item.context.sessionScopeVersion !== other.context?.sessionScopeVersion
+      )
+        throw stale();
+      const earlier = input.earlier ?? [];
+      if (earlier.length > 18 || earlier.length > j) throw stale();
+      const originals = [
+        ...earlier.map((r) => r.text),
+        input.otherText,
+        input.original,
+      ];
+      const run = rows.slice(j - earlier.length, i + 1);
+      const text = run
+        .map((row, k) => {
+          const reference = earlier[k];
+          if (
+            (reference &&
+              (reference.id !== row.id ||
+                reference.eventId !== row.eventId ||
+                reference.version !== revisionOf(row))) ||
+            row.context?.sessionScopeVersion !==
+              item.context?.sessionScopeVersion ||
+            row.revisedAttachments?.length ||
+            !originals[k]
+          )
+            throw stale();
+          return row.revisedText ?? originals[k];
+        })
+        .join("\n\n");
+      if (text.length > 16000) throw new HostRequestError("合并后文字太长。");
+      // The complete run is verified before one journal write. A cancelled
+      // predecessor is followed through to the first row, preserving order.
+      positions = run.map((row, k) => ({
+        id: row.id,
+        queueRevision,
+        position: positionOf(row),
+        predecessor: row.predecessor,
+        ...(k === 0 ? { text } : { merged: true }),
+      }));
+    } else {
+      const start = Math.min(i, j);
+      const ordered = rows.slice(start, start + 3);
+      const first = ordered[0]!;
+      ordered[0] = ordered[1]!;
+      ordered[1] = first;
+      positions = ordered.map((q, k) => ({
+        id: q.id,
+        queueRevision,
+        position: positionOf(rows[start + k]!),
+        predecessor: k ? predecessorOf(ordered[k - 1]!) : first.predecessor,
+      }));
+    }
+    await writeFileAtomic(reorderFile, JSON.stringify(positions), {
+      mode: 0o600,
+    });
+    await applyPositions(positions);
+  } finally {
+    await release();
+  }
+}
 export async function moveQueuedRequest(
   agent: AgentProfile,
   input: {
@@ -358,6 +591,8 @@ export async function insertQueuedRequest(
     if (
       item.state !== "queued" ||
       item.waitReason ||
+      item.editLock ||
+      item.revisedText ||
       item.resumeOnly ||
       !item.context?.interactive ||
       item.context.deliveryKeyHash ||
@@ -629,6 +864,7 @@ export async function changeQueuedRequest(
     if (
       !item ||
       item.roomId !== roomId ||
+      item.editLock ||
       !(action === "start"
         ? item.state === "paused"
         : ["queued", "paused"].includes(item.state) ||
@@ -637,16 +873,31 @@ export async function changeQueuedRequest(
       throw new HostRequestError("排队项已改变，请刷新。");
     item.state = action === "cancel" ? "cancelled" : "queued";
     if (action === "start") {
-      if (!item.waitReason) delete item.predecessor;
+      if (!item.waitReason && !item.manualPause) delete item.predecessor;
+      if (item.manualPause) {
+        delete item.manualPause;
+        item.queueRevision = randomUUID();
+      }
       delete item.pauseAt;
       delete item.waitAttempts;
       delete item.retryAfter;
-    } else delete item.context;
+    } else {
+      delete item.context;
+      delete item.revisedAttachments;
+    }
     await saveItem(item);
     if (action === "cancel") await discardAdmission(item);
   } finally {
     await release();
   }
+}
+
+async function expireEdit(item: Queued) {
+  delete item.editLock;
+  item.state = "paused";
+  item.manualPause = true;
+  item.queueRevision = randomUUID();
+  await saveItem(item);
 }
 
 function expired(item: Queued) {
@@ -673,6 +924,7 @@ function ready(
   running: Operation[],
   capacity?: Capacity,
 ) {
+  if (item.editLock) return false;
   const node = capacityNode(item);
   if (node && item.state === "queued" && capacity?.checking.has(node))
     return false;
@@ -682,6 +934,7 @@ function ready(
     (item.state === "queued" ||
       item.state === "dispatching" ||
       (item.state === "paused" &&
+        !item.manualPause &&
         !item.waitReason &&
         entries.some(
           (q) =>
@@ -809,6 +1062,61 @@ export function watchHostCapacity(pump: () => void) {
   };
 }
 
+// Skip only explicit user holds. Rotate the first ready turn past them in
+// the same journal as a manual move. When the held turn resumes it follows
+// the *actual* last predecessor, even if Matrix timestamps run the other way.
+async function advancePastHolds(entries: Queued[], item: Queued) {
+  if (
+    item.state !== "queued" ||
+    !item.predecessor ||
+    !item.context?.interactive
+  )
+    return true;
+  const lane = entries.filter(
+    (row) =>
+      sameConversation(item, row) &&
+      ["queued", "paused", "dispatching", "inserting"].includes(row.state),
+  );
+  const i = lane.indexOf(item);
+  if (i < 1) return true;
+  const held = lane.slice(0, i);
+  if (!held.some((row) => row.manualPause)) return true;
+  if (
+    held.some(
+      (row) =>
+        row.state !== "paused" ||
+        !row.manualPause ||
+        row.waitReason ||
+        row.admission,
+    )
+  )
+    return false;
+  const next = lane[i + 1];
+  const ordered = [item, ...held, ...(next ? [next] : [])];
+  if (
+    ordered.some(
+      (row) =>
+        row.userId !== item.userId ||
+        row.deviceId !== item.deviceId ||
+        row.threadRootId === undefined ||
+        (row.state !== "queued" && row.state !== "paused"),
+    )
+  )
+    return false;
+  const positions = ordered.map((row, k): QueuePosition => ({
+    id: row.id,
+    queueRevision: row.editLock ? (row.queueRevision ?? row.id) : randomUUID(),
+    position: positionOf(lane[k]!),
+    predecessor: k ? predecessorOf(ordered[k - 1]!) : held[0]!.predecessor,
+  }));
+  await writeFileAtomic(reorderFile, JSON.stringify(positions), {
+    mode: 0o600,
+  });
+  await applyPositions(positions);
+  for (const [k, row] of ordered.entries()) Object.assign(row, positions[k]);
+  return true;
+}
+
 export async function pumpHostQueue(
   registered?: readonly AgentProfile[],
   observe?: ReturnType<typeof watchHostCapacity>,
@@ -823,7 +1131,10 @@ export async function pumpHostQueue(
   ]);
   const capacity = await observe?.(pending, running);
   const work = pending.some(
-    (item) => expired(item) || ready(item, pending, running, capacity),
+    (item) =>
+      (item.editLock && item.editLock.expires <= Date.now()) ||
+      expired(item) ||
+      ready(item, pending, running, capacity),
   );
   const inserting = pending.filter((item) => item.state === "inserting");
   if (!work && !inserting.length) return;
@@ -844,6 +1155,10 @@ export async function pumpHostQueue(
     for (const item of entries) {
       // Check the persisted deadline before dispatch, including after sleep
       // or a host restart. Never pause a worker which has claimed its turn.
+      if (item.editLock && item.editLock.expires <= Date.now()) {
+        await expireEdit(item);
+        continue;
+      }
       if (expired(item)) {
         item.state = "paused";
         delete item.retryAfter;
@@ -857,7 +1172,7 @@ export async function pumpHostQueue(
           a.client.getSafeUserId() === item.userId &&
           a.client.getDeviceId() === item.deviceId,
       );
-      if (!agent) continue;
+      if (!agent || !(await advancePastHolds(entries, item))) continue;
       let previous = item.predecessor;
       let blocked = false;
       const visited = new Set<string>();
@@ -915,6 +1230,10 @@ export async function pumpHostQueue(
         context = {
           ...context,
           queueOrder: {
+            ...(item.revisedText ? { text: item.revisedText } : {}),
+            ...(item.revisedAttachments
+              ? { attachments: item.revisedAttachments }
+              : {}),
             ...(prior && prior.createdAt > item.createdAt
               ? { laterPredecessor: prior.eventId }
               : {}),
@@ -1145,7 +1464,9 @@ export async function launchHostRequest(
       const predecessor = prior && predecessorOf(prior);
       await saveItem({
         ...operation,
-        state: "queued",
+        ...(context.holdQueue
+          ? { state: "paused" as const, manualPause: true }
+          : { state: "queued" as const }),
         createdAt: Math.max(Date.now(), lastCreatedAt + 1),
         predecessor,
       });
@@ -1336,6 +1657,7 @@ export const main = defineCommand({
           // A prior selection may have lost its place before this child started.
           if (
             !row ||
+            row.editLock ||
             row.queueRevision !== operation.queueRevision ||
             row.voiceCall !== operation.voiceCall ||
             !sameRequest(
@@ -1442,6 +1764,7 @@ export const main = defineCommand({
             delete claimed.waitAttempts;
             delete claimed.pauseAt;
             delete claimed.context;
+            delete claimed.revisedAttachments;
             delete claimed.retryAfter;
           }
           await saveItem(claimed);

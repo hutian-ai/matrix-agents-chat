@@ -73,6 +73,8 @@ import {
   insertQueuedRequest,
   movableQueue,
   moveQueuedRequest,
+  reviseQueuedRequest,
+  revisionOf,
 } from "../host-worker.js";
 import { collapsedActivity, readActivityPage } from "../activity-history.js";
 import { readStoredOutput, type StoredOutput } from "../output-transfer.mjs";
@@ -383,7 +385,11 @@ async function main() {
 
   // Only a directly addressed text message can be delivered intact by steer.
   // Matrix threads include a fallback reply to the root even without a quote.
-  function insertionText(content: IEvent["content"], userId: string) {
+  function insertionText(
+    content: IEvent["content"],
+    userId: string,
+    allowFiles = false,
+  ) {
     const mentions = content["m.mentions"]?.user_ids;
     const relation = content["m.relates_to"];
     if (
@@ -391,7 +397,7 @@ async function main() {
       !Array.isArray(mentions) ||
       mentions.length !== 1 ||
       mentions[0] !== userId ||
-      content["org.hutian.agents-chat.attachments"] ||
+      (!allowFiles && content["org.hutian.agents-chat.attachments"]) ||
       (relation?.["m.in_reply_to"] && !relation.is_falling_back) ||
       typeof content.body !== "string" ||
       !content.body.trim() ||
@@ -1630,8 +1636,25 @@ async function main() {
             checking.has(q.id) || q.state === "inserting" ? "queued" : q.state,
           insertion: q.insertion?.status,
           moveBeforeId: moveBefore.get(q.id),
+          editVersion: revisionOf(q),
+          queuedText: q.revisedText,
+          queuedAttachments: q.revisedAttachments?.map(
+            ({ id, name, mime, size }) => ({ id, name, mime, size }),
+          ),
+          manualPause: q.manualPause,
+          editing: !!q.editLock,
+          editable:
+            !!revisionOf(q) &&
+            page.events.some(
+              (e) =>
+                e.event_id === q.eventId &&
+                e.sender === human.getSafeUserId() &&
+                insertionText(e.content, q.userId, true),
+            ),
           insertable:
             q.state === "queued" &&
+            !q.editLock &&
+            !q.revisedAttachments?.length &&
             !q.waitReason &&
             !q.resumeOnly &&
             q.context?.interactive === true &&
@@ -2007,6 +2030,8 @@ async function main() {
               "deliveryFile",
               "originalDelivery",
               "interactive",
+              "holdQueue",
+              "sessionGoal",
               "voiceCall",
             ].includes(key),
         )
@@ -2069,6 +2094,22 @@ async function main() {
       )
         reject(400, "交互设置无效。");
       if (
+        (context.holdQueue !== undefined ||
+          context.sessionGoal !== undefined) &&
+        ((context.holdQueue !== undefined && context.holdQueue !== true) ||
+          (context.sessionGoal !== undefined &&
+            (typeof context.sessionGoal !== "string" ||
+              !context.sessionGoal.trim() ||
+              context.sessionGoal.length > 4000)) ||
+          context.interactive !== true ||
+          context.voiceCall ||
+          room.kind !== "direct" ||
+          room.parentRoomId ||
+          threadOf(source) ||
+          context.deliveryKeyHash)
+      )
+        reject(400, "暂存和会话目标仅适用于当前私聊的普通消息。");
+      if (
         context.voiceCall !== undefined &&
         (context.voiceCall !== true ||
           room.kind !== "direct" ||
@@ -2103,6 +2144,8 @@ async function main() {
             "timeoutMs",
             "silentNoUpdate",
             "interactive",
+            "holdQueue",
+            "sessionGoal",
             "voiceCall",
             "config",
             "originalDelivery",
@@ -2594,12 +2637,134 @@ async function main() {
       !/^[\da-f-]{36}$/i.test(body.id) ||
       (body.action !== "cancel" &&
         body.action !== "start" &&
+        body.action !== "revise" &&
         body.action !== "moveToFront" &&
         body.action !== "insert")
     )
       reject(400, "排队操作无效。");
     if (externalWorkScope.getStore() && body.action !== "cancel")
       reject(403, "独立工作会话仅允许取消排队。");
+    if (body.action === "revise") {
+      const { roomId, eventId, agent, source } = await messageId(body);
+      const change = body.change as Record<string, unknown> | undefined;
+      const kind = change?.kind;
+      if (
+        !change ||
+        (kind !== "pause" &&
+          kind !== "beginEdit" &&
+          kind !== "endEdit" &&
+          kind !== "edit" &&
+          kind !== "up" &&
+          kind !== "down" &&
+          kind !== "merge")
+      )
+        reject(400, "操作无效。");
+      const threadRootId = await executionThread(human, roomId, source);
+      const editing = kind === "edit" || kind === "beginEdit";
+      const plain = (content: IEvent["content"], index: number) => {
+        const text = insertionText(
+          content,
+          agent.client.getSafeUserId(),
+          editing,
+        );
+        if (
+          !text ||
+          !Array.isArray(body.revisionDigests) ||
+          createHash("sha256").update(text.trim()).digest("hex") !==
+            body.revisionDigests[index]
+        )
+          reject(409, "消息授权已变化。");
+        return text;
+      };
+      const original =
+        editing || kind === "merge" ? plain(source.content!, 0) : null;
+      let otherText = null;
+      const earlier: {
+        id: string;
+        eventId: string;
+        version: string;
+        text: string;
+      }[] = [];
+      if (kind === "merge") {
+        const readPrevious = async (eventId: unknown, index: number) => {
+          const other = await messageId({ ...body, eventId });
+          if (
+            (await executionThread(human, roomId, other.source)) !==
+            threadRootId
+          )
+            reject(409, "讨论串已变化。");
+          return plain(other.source.content!, index);
+        };
+        otherText = await readPrevious(change.otherEvent, 1);
+        if (change.earlier !== undefined) {
+          if (!Array.isArray(change.earlier) || change.earlier.length > 18)
+            reject(400, "一次最多合并 20 条消息。");
+          for (const entry of change.earlier) {
+            if (
+              !entry ||
+              typeof entry.id !== "string" ||
+              typeof entry.version !== "string" ||
+              typeof entry.eventId !== "string"
+            )
+              reject(400, "队列项无效。");
+            earlier.push({
+              id: entry.id,
+              version: entry.version,
+              eventId: entry.eventId,
+              text: await readPrevious(entry.eventId, 2 + earlier.length),
+            });
+          }
+        }
+      }
+      const files = source.content?.["org.hutian.agents-chat.attachments"];
+      const ids = (v: unknown): string[] | undefined => {
+        if (v === undefined) return;
+        if (
+          !Array.isArray(v) ||
+          v.length > 20 ||
+          v.some((id) => typeof id !== "string")
+        )
+          reject(400, "附件信息无效。");
+        return v;
+      };
+      // Resolve new media only against this human's upload receipts in
+      // the same room and thread. Never accept client-supplied media URIs.
+      const uploads =
+        kind === "edit"
+          ? await uploadedChatFiles(
+              human,
+              ids(change.uploadIds) ?? [],
+              roomId,
+              threadRootId ?? undefined,
+            ).catch(() => reject(400, "附件不可用，请在当前会话重新选择文件。"))
+          : [];
+      try {
+        await reviseQueuedRequest(agent, {
+          earlier,
+          editId: change.editId,
+          files: Array.isArray(files) ? files : [],
+          uploads,
+          keepAttachmentIds: ids(change.keepAttachmentIds),
+          roomId,
+          eventId,
+          threadRootId,
+          id: body.id,
+          version: body.version,
+          kind,
+          text: change.text,
+          original,
+          otherId: change.otherId,
+          otherEvent: change.otherEvent,
+          otherVersion: change.otherVersion,
+          otherText,
+        });
+      } catch (error) {
+        if (error instanceof HostRequestError) reject(409, error.message);
+        throw error;
+      }
+      pump();
+      return { accepted: true };
+    }
     if (body.action === "moveToFront") {
       const { roomId, eventId, agent, source } = await messageId(body);
       if (

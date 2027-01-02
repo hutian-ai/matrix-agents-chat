@@ -353,6 +353,8 @@ export interface HostContext {
   deliveryKeyHash?: string;
   deliveryFile?: string;
   originalDelivery?: true;
+  holdQueue?: true;
+  sessionGoal?: string;
   silentNoUpdate?: boolean;
   executionMode?: "text" | "task";
   timeoutMs?: number;
@@ -371,7 +373,12 @@ export interface HostContext {
   voiceCall?: true;
   /** Assigned by the host queue after confirmed delivery; never accepted over HTTP. */
   continuationReplyId?: string;
-  queueOrder?: { laterPredecessor?: string; deferred: string[] };
+  queueOrder?: {
+    laterPredecessor?: string;
+    deferred: string[];
+    text?: string;
+    attachments?: ChatFile[];
+  };
 }
 
 export function hasModelLabel<
@@ -395,6 +402,11 @@ function instructionBlock(text: string, start: number) {
     length: text.length,
     digest: createHash("sha256").update(text).digest("hex"),
   };
+}
+
+function hasQueueOverride(context?: HostContext) {
+  const order = context?.queueOrder;
+  return order?.text !== undefined || order?.attachments !== undefined;
 }
 
 // Build the text and its exact spans together, before any resume decision.
@@ -441,9 +453,18 @@ export function buildChatPrompt({
     ? "\n\n工具用法（取代此前说明，授权以实际调用为准）：\n" +
       context.toolGuidance
     : "";
-  const turn = context?.turnInstructions
-    ? "\n\n本轮执行要求（由宿主提供，仅适用于本轮）：\n" +
-      context.turnInstructions
+  // The team planner fetches the immutable Matrix event. Replace its
+  // invitation for this turn only. The runtime also fences the tool itself.
+  const requirements = hasQueueOverride(context)
+    ? [
+        ...(context?.turnInstructions?.split("\n\n") ?? []).filter(
+          (paragraph) => !paragraph.includes("start_chat_collaboration"),
+        ),
+        "本条消息在排队时已编辑或合并。请按当前内容处理，不要用原消息发起协作。若需要其他成员参与，请用户把最新需求作为新消息发送。",
+      ].join("\n\n")
+    : context?.turnInstructions;
+  const turn = requirements
+    ? "\n\n本轮执行要求（由宿主提供，仅适用于本轮）：\n" + requirements
     : "";
   const messageHeader = "\n\n消息：\n";
   const message =
@@ -1222,7 +1243,9 @@ export async function runHostRequest(args: {
         : ["--receipt", receipt];
       if (retryAdmission) commandArgs.push("--retry-admission", "yes");
       else if (returning) commandArgs.push("--reconcile");
-      const attachments = source.content["org.hutian.agents-chat.attachments"];
+      const attachments =
+        args.context?.queueOrder?.attachments ??
+        source.content["org.hutian.agents-chat.attachments"];
       const workspaceDshModel = isWorkspaceDshModel(job.provider, job.model)
         ? job.model
         : undefined;
@@ -1245,6 +1268,7 @@ export async function runHostRequest(args: {
             JSON.stringify({
               url: args.context.toolBridgeUrl,
               token: args.context.toolBridgeToken,
+              ...(hasQueueOverride(args.context) && { queueOverride: true }),
               ...(args.context.externalWorkScope && {
                 externalWorkScope: args.context.externalWorkScope,
               }),
@@ -1523,11 +1547,15 @@ export async function runHostRequest(args: {
           : args.context?.executionMode === "task"
             ? config.HOST_TASK_INSTRUCTIONS
             : config.HOST_INSTRUCTIONS;
+        const body = args.context?.queueOrder?.text ?? source.content.body;
+        // Keep the goal in this turn's user content, never in system rules or the Matrix event.
         const { prompt, blocks } = buildChatPrompt({
           hostInstructions,
           context: args.context,
           historyMode: scopedText ? undefined : historyMode,
-          body: source.content.body,
+          body: args.context?.sessionGoal
+            ? body + "\n\n【会话目标】\n" + args.context.sessionGoal
+            : body,
           messageContext: context,
           silentNoUpdate: job.silentNoUpdate,
         });

@@ -274,7 +274,17 @@ export async function runExecution(argv, shared) {
     ["scope_changed", "caller_grant_scope_changed"],
   ]);
   let callerBridge;
+  // Collaboration derives the brief from the original event, not the
+  // revised queue input. A resumed session may still know the old tool.
+  const unavailableForTurn = (name) =>
+    callerBridge?.queueOverride === true && name === "start_chat_collaboration";
   async function callerRequest(body, readOnly = false, signal) {
+    if (body.action === "call" && unavailableForTurn(body.name))
+      return {
+        isError: true,
+        content:
+          "排队消息已编辑或合并。请用户把最新需求作为新消息发送后再发起协作。",
+      };
     const response = await fetch(callerBridge.url, {
       method: "POST",
       redirect: "error",
@@ -576,6 +586,10 @@ export async function runExecution(argv, shared) {
         throw new Error("caller_bridge_invalid");
       if (!waiting || plan || prior || callerBridge.externalWorkScope) {
         const catalog = await callerRequest({ action: "describe" });
+        if (callerBridge.queueOverride)
+          catalog.definitions = catalog.definitions.filter(
+            (tool) => !unavailableForTurn(tool.name),
+          );
         if (
           callerBridge.externalWorkScope &&
           (catalog.externalWorkScope !== callerBridge.externalWorkScope ||
